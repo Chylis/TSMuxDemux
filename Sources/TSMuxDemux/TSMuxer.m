@@ -20,9 +20,18 @@
 
 @implementation TSMuxerSettings
 
+-(instancetype _Nonnull)initWithPresentationDelayMs:(NSUInteger)presentationDelayMs
+{
+    self = [super init];
+    if (self) {
+        _presentationDelayMs = presentationDelayMs;
+    }
+    return self;
+}
+
 -(instancetype)copyWithZone:(NSZone *)zone
 {
-    TSMuxerSettings *copy = [[self class] allocWithZone:zone];
+    TSMuxerSettings *copy = [[[self class] allocWithZone:zone] initWithPresentationDelayMs:self.presentationDelayMs];
     copy.pmtPid = self.pmtPid;
     copy.pcrPid = self.pcrPid;
     copy.videoPid = self.videoPid;
@@ -31,7 +40,6 @@
     copy.pcrIntervalMs = self.pcrIntervalMs;
     copy.targetBitrateKbps = self.targetBitrateKbps;
     copy.maxNumQueuedAccessUnits = self.maxNumQueuedAccessUnits;
-    copy.presentationDelayMs = self.presentationDelayMs;
     return copy;
 }
 

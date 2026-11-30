@@ -79,8 +79,9 @@ static NSUInteger countNullPackets(NSArray<NSData*> *packets) {
 
 #pragma mark - Settings Helper
 
+/// No presentation delay: timestamps anchor at the first access unit muxed.
 static TSMuxerSettings *makeSettings(void) {
-    TSMuxerSettings *settings = [[TSMuxerSettings alloc] init];
+    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:0];
     settings.pmtPid = 4096;
     settings.pcrPid = 256;
     settings.videoPid = 256;
@@ -172,7 +173,7 @@ static TSMuxerSettings *makeSettings(void) {
 }
 
 - (void)test_settings_copyPreservesAllFields {
-    TSMuxerSettings *settings = [[TSMuxerSettings alloc] init];
+    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:800];
     settings.pmtPid = 4096;
     settings.pcrPid = 256;
     settings.videoPid = 256;
@@ -191,6 +192,7 @@ static TSMuxerSettings *makeSettings(void) {
     XCTAssertEqual(copy.pcrIntervalMs, (NSUInteger)25);
     XCTAssertEqual(copy.targetBitrateKbps, (NSUInteger)5000);
     XCTAssertEqual(copy.maxNumQueuedAccessUnits, (NSUInteger)100);
+    XCTAssertEqual(copy.presentationDelayMs, (NSUInteger)800);
 }
 
 #pragma mark - VBR Baseline (sanity)

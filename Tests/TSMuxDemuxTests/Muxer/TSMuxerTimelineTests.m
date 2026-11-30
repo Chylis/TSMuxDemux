@@ -128,9 +128,9 @@ static int64_t TimelineReadTimestamp(const uint8_t *b)
 static const uint16_t kVideoPid = 256;
 static const uint16_t kAudioPid = 257;
 
-static TSMuxerSettings *makeTimelineSettings(NSUInteger targetBitrateKbps)
+static TSMuxerSettings *makeTimelineSettings(NSUInteger targetBitrateKbps, NSUInteger presentationDelayMs)
 {
-    TSMuxerSettings *settings = [[TSMuxerSettings alloc] init];
+    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:presentationDelayMs];
     settings.pmtPid = 4096;
     settings.pcrPid = kVideoPid;
     settings.videoPid = kVideoPid;
@@ -290,7 +290,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000)
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000, 0)
                                         wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
     feedLive(muxer, &clock, clock, 500 * kMs, 100 * kMs, 30 * kMs, 2000);
@@ -321,7 +321,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000)
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000, 0)
                                         wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
     feedLive(muxer, &clock, clock, 500 * kMs, 100 * kMs, 30 * kMs, 2000);
@@ -359,7 +359,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000)
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(5000, 0)
                                         wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
     feedLive(muxer, &clock, clock, 200 * kMs, 100 * kMs, 30 * kMs, 2000);
@@ -406,7 +406,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(0)
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(0, 0)
                                         wallClockNanos:^{ return clock; } delegate:recorder];
     feedLive(muxer, &clock, clock, 500 * kMs, 100 * kMs, 30 * kMs, 2000);
     const NSUInteger beforePause = recorder.packets.count;
@@ -435,7 +435,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
     for (NSNumber *rate in @[@0, @5000]) {
         TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
         __block uint64_t clock = 5000 * kMs;
-        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue)
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue, 0)
                                             wallClockNanos:^{ return clock; } delegate:recorder];
         [muxer tick];
         feedLive(muxer, &clock, clock, 500 * kMs, 100 * kMs, 30 * kMs, 2000);
@@ -477,9 +477,9 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
         TSTimelineRecorder *plain = [[TSTimelineRecorder alloc] init];
         TSTimelineRecorder *resumed = [[TSTimelineRecorder alloc] init];
         __block uint64_t clockA = 5000 * kMs, clockB = 5000 * kMs;
-        TSMuxer *a = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue)
+        TSMuxer *a = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue, 0)
                                         wallClockNanos:^{ return clockA; } delegate:plain];
-        TSMuxer *b = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue)
+        TSMuxer *b = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate.unsignedIntegerValue, 0)
                                         wallClockNanos:^{ return clockB; } delegate:resumed];
         [b resumeAfterPause];
         feedLive(a, &clockA, clockA, 300 * kMs, 100 * kMs, 30 * kMs, 2000);
@@ -499,8 +499,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxerSettings *settings = makeTimelineSettings(rate);
-    settings.presentationDelayMs = delayMs;
+    TSMuxerSettings *settings = makeTimelineSettings(rate, delayMs);
     TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
     // Video with a DTS 40 ms before its PTS, as with B-frames.
@@ -532,8 +531,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
     for (NSNumber *rate in @[@0, @5000]) {
         TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
         __block uint64_t clock = 5000 * kMs;
-        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-        settings.presentationDelayMs = 800;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, 800);
         TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
         [muxer tick];
         // Video only for its first 400 ms, so the first access unit muxed is video, with a DTS 40 ms
@@ -563,8 +561,8 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
             NSString *what = [NSString stringWithFormat:@"rate %@, stamps offset by %@ ns", rate, stampOffset];
             TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
             __block uint64_t clock = 5000 * kMs;
-            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-            settings.presentationDelayMs = stampOffset.longLongValue == 0 ? 100 : 800;
+            const NSUInteger delayMs = stampOffset.longLongValue == 0 ? 100 : 800;
+            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, delayMs);
             TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
             NSArray<NSString*> *warnings = delayWarningsDuring(^{
                 feedLiveStamped(muxer, &clock, clock, 1000 * kMs, 400 * kMs, UINT64_MAX, 2000, 40 * (int64_t)kMs,
@@ -591,8 +589,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
         NSString *what = [NSString stringWithFormat:@"rate %@", rate];
         TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
         __block uint64_t clock = 5000 * kMs;
-        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-        settings.presentationDelayMs = 800;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, 800);
         TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
         NSArray<NSString*> *warnings = delayWarningsDuring(^{
             feedLiveStamped(muxer, &clock, clock, 1000 * kMs, 400 * kMs, UINT64_MAX, 2000, 0, 5000 * (int64_t)kMs);
@@ -617,8 +614,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 {
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
-    TSMuxerSettings *settings = makeTimelineSettings(5000);
-    settings.presentationDelayMs = 800;
+    TSMuxerSettings *settings = makeTimelineSettings(5000, 800);
     TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
     // No tick for 200 ms; then a sound captured 40 ms ago, out of its encoder 30 ms after capture.
@@ -657,8 +653,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
         for (NSNumber *delay in @[@0, @800]) {
             TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
             __block uint64_t clock = 5000 * kMs;
-            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-            settings.presentationDelayMs = delay.unsignedIntegerValue;
+            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, delay.unsignedIntegerValue);
             TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; }
                                                       delegate:recorder];
             [muxer tick];
@@ -726,8 +721,7 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
         TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
         const uint64_t start = 5000 * kMs;
         __block uint64_t clock = start;
-        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-        settings.presentationDelayMs = 800;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, 800);
         TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
         [muxer tick];
         feedLiveStamped(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000, 40 * (int64_t)kMs, 0);
@@ -766,14 +760,42 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
     }
 }
 
+/// 0 is an explicit choice, not a default: timestamps anchor at the first access unit muxed,
+/// whatever its latency (its DTS is PTS 0 at PCR 0), so video that leaves its encoder 400 ms
+/// after capture, behind audio that took 30 ms, is muxed after its PTS. (The first PCR rides on
+/// the video PID, so it comes with the first video, not at 0.)
+-(void)test_presentationDelay_zero_anchorsAtTheFirstAccessUnit
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+        __block uint64_t clock = 5000 * kMs;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, 0);
+        XCTAssertEqual(settings.presentationDelayMs, 0u);
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+        [muxer tick];
+        feedLive(muxer, &clock, clock, 1000 * kMs, 400 * kMs, 30 * kMs, 2000);
+        TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+        TSTimelinePes *first = timeline.pes.firstObject;
+        XCTAssertEqual(first.pid, kAudioPid, @"rate %@", rate);
+        XCTAssertEqual(first.pts, 0, @"rate %@", rate);
+        NSUInteger video = 0;
+        for (TSTimelinePes *pes in timeline.pes) {
+            const int64_t pcr = pcrAtOrAfter(timeline, pes.index);
+            if (pes.pid != kVideoPid || pcr < 0) continue;
+            XCTAssertLessThan(pes.pts - pcr, 0, @"rate %@: video PTS %lld is muxed after it", rate, pes.pts);
+            video++;
+        }
+        XCTAssertGreaterThan(video, 10u, @"rate %@", rate);
+    }
+}
+
 /// The delay holds across a resume: the PCR moves on by the pause, as the capture clock does.
 -(void)test_presentationDelay_holdsAcrossAResume
 {
     for (NSNumber *rate in @[@0, @5000]) {
         TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
         __block uint64_t clock = 5000 * kMs;
-        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
-        settings.presentationDelayMs = 800;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue, 800);
         TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
         [muxer tick];
         feedLive(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000);

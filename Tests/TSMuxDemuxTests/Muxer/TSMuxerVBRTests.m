@@ -77,8 +77,9 @@ static NSArray<NSNumber*> *extractPcrValues(NSArray<NSData*> *packets, uint16_t 
 
 #pragma mark - Settings Helper
 
+/// No presentation delay: timestamps anchor at the first access unit muxed.
 static TSMuxerSettings *makeSettings(void) {
-    TSMuxerSettings *settings = [[TSMuxerSettings alloc] init];
+    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:0];
     settings.pmtPid = 4096;
     settings.pcrPid = 256;
     settings.videoPid = 256;

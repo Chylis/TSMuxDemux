@@ -54,10 +54,12 @@
 @property(nonatomic) NSUInteger maxNumQueuedAccessUnits;
 
 /// How long after its timestamp an access unit is presented, on the PCR's clock, in milliseconds.
+/// Required: set by -initWithPresentationDelayMs:, there is no default.
 /// Every PTS and DTS then leads the PCR at its packet by this delay less the time from the access
 /// unit's timestamp to that packet (its encode latency, then the queue and, in CBR, the pacer),
 /// so choose it above that, with a margin. Requires access-unit timestamps on the wall clock
-/// (wallClockNanos's timebase), as a capture on the host clock is.
+/// (wallClockNanos's timebase), as a capture on the host clock is. For a receiver that follows the
+/// PCR, it is the delay from capture to presentation.
 /// Anchored when the first access unit is muxed: PCR 0 then, and that access unit leads it by the
 /// delay less its own latency (to whole 90 kHz ticks, so frame-grid timestamps keep even steps).
 /// A first access unit muxed later than the delay after its timestamp (or stamped on a clock that
@@ -65,10 +67,16 @@
 /// more than a second ahead leads PCR 0 by the delay: its DTS is PTS delay at PCR 0. Both log a
 /// warning. One less than a second ahead is taken for the CBR pacer's lag (transport time trails
 /// the wall clock by up to the time since the last tick) and leads PCR 0 by the delay plus that.
-/// When 0 (the default), timestamps are anchored at the first access unit muxed, whatever its
-/// latency: its DTS (or PTS) is PTS 0 at PCR 0, so an access unit with a longer latency than the
-/// first one's (video after audio, say) is muxed after its PTS.
-@property(nonatomic) NSUInteger presentationDelayMs;
+/// 0 is a valid, explicit choice: timestamps are anchored at the first access unit muxed, whatever
+/// its latency: its DTS (or PTS) is PTS 0 at PCR 0, so an access unit with a longer latency than
+/// the first one's (video after audio, say) is muxed after its PTS.
+@property(nonatomic, readonly) NSUInteger presentationDelayMs;
+
+/// The settings with the presentation delay, which has no default (0 anchors at the first access
+/// unit muxed). The other properties start at 0 and must be set before the muxer is made.
+-(instancetype _Nonnull)initWithPresentationDelayMs:(NSUInteger)presentationDelayMs NS_DESIGNATED_INITIALIZER;
+-(instancetype _Nonnull)init NS_UNAVAILABLE;
++(instancetype _Nonnull)new NS_UNAVAILABLE;
 
 @end
 

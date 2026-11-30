@@ -163,7 +163,7 @@ A "single program" muxer. Supports VBR and CBR modes.
 
 2) Configure settings (all properties are required):
 ```objc
-TSMuxerSettings *settings = [[TSMuxerSettings alloc] init];
+TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:800]; // required: see below
 settings.pmtPid = 4096;
 settings.videoPid = 200;
 settings.audioPid = 210;
@@ -173,6 +173,13 @@ settings.pcrIntervalMs = 30;        // ISO 13818-1 recommends <= 40ms
 settings.targetBitrateKbps = 35000; // 0 = VBR, > 0 = CBR with null-packet stuffing
 settings.maxNumQueuedAccessUnits = 300; // 0 = unlimited
 ```
+
+The presentation delay has no default: it is how long after its timestamp (on the host clock) each
+access unit is presented on the PCR's clock, so every PTS and DTS leads the PCR by the delay less
+the access unit's encode latency and its time in the muxer. Choose it above the slowest encoder's
+latency, with a margin; for a receiver that follows the PCR it is the delay from capture to
+presentation. 0 is valid and anchors the timestamps at the first access unit muxed (PTS 0 at
+PCR 0), whatever its latency.
 
 3) Create muxer:
 ```objc
