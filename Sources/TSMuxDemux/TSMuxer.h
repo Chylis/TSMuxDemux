@@ -53,11 +53,29 @@
 /// When 0, the queue is unlimited.
 @property(nonatomic) NSUInteger maxNumQueuedAccessUnits;
 
+/// How long after its timestamp an access unit is presented, on the PCR's clock, in milliseconds.
+/// Every PTS and DTS then leads the PCR at its packet by this delay less the time from the access
+/// unit's timestamp to that packet (its encode latency, then the queue and, in CBR, the pacer),
+/// so choose it above that, with a margin. Requires access-unit timestamps on the wall clock
+/// (wallClockNanos's timebase), as a capture on the host clock is.
+/// Anchored when the first access unit is muxed: PCR 0 then, and that access unit leads it by the
+/// delay less its own latency (to whole 90 kHz ticks, so frame-grid timestamps keep even steps).
+/// A first access unit muxed later than the delay after its timestamp (or stamped on a clock that
+/// is behind) is anchored at itself, as with 0: its DTS is PTS 0 at PCR 0. One stamped on a clock
+/// more than a second ahead leads PCR 0 by the delay: its DTS is PTS delay at PCR 0. Both log a
+/// warning. One less than a second ahead is taken for the CBR pacer's lag (transport time trails
+/// the wall clock by up to the time since the last tick) and leads PCR 0 by the delay plus that.
+/// When 0 (the default), timestamps are anchored at the first access unit muxed, whatever its
+/// latency: its DTS (or PTS) is PTS 0 at PCR 0, so an access unit with a longer latency than the
+/// first one's (video after audio, say) is muxed after its PTS.
+@property(nonatomic) NSUInteger presentationDelayMs;
+
 @end
 
 /// A (basic) "single program" transport stream muxer.
 /// Usage: Feed it with access units (in local/host timescale) and receive ts-packets via the delegate method.
-/// PTS/DTS are epoch-relative (offset so the stream starts at zero).
+/// PTS/DTS are epoch-relative (offset so the stream starts at zero, or at the presentation delay, see
+/// TSMuxerSettings.presentationDelayMs).
 /// PCR derives from virtual transport time in CBR (byte-position-driven) or wall clock in VBR.
 @interface TSMuxer : NSObject
 
@@ -68,7 +86,9 @@
 
 /// Wall clock for the muxer, in nanoseconds. Used for CBR pacing and VBR transport time.
 /// Must be monotonic. In VBR mode, must be the same clock used for AU PTS/DTS timestamps
-/// (PCR derives directly from it). In CBR mode, PCR derives from virtual transport time instead.
+/// (PCR derives directly from it). In CBR mode, PCR derives from virtual transport time instead;
+/// with a presentation delay, it must be the timestamps' clock in CBR as well (the delay is
+/// anchored at the wall-clock time of the first access unit's transport time).
 @property(nonatomic, copy, readonly, nonnull) uint64_t (^wallClockNanos)(void);
 
 /// Throws upon validation error on other initialisation error.

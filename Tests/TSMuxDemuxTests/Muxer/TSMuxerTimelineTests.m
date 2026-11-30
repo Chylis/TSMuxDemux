@@ -2,8 +2,8 @@
 //  TSMuxerTimelineTests.m
 //  TSMuxDemuxTests
 //
-//  The muxer's timeline across a pause: a resume after the caller stopped ticking.
-//  Driven by a mock wall clock, so a pause of a minute takes no time.
+//  The muxer's timeline: a resume after the caller stopped ticking, and the presentation delay
+//  (PTS against PCR). Driven by a mock wall clock, so a pause of a minute takes no time.
 //
 
 #import <XCTest/XCTest.h>
@@ -168,23 +168,111 @@ static const uint64_t kMs = 1000000ULL;
 /// Feeds a muxer like a contributor: video every 40 ms that leaves its encoder `videoLatency`
 /// after capture, audio every 20 ms `audioLatency` after capture, a tick every 10 ms. Runs from
 /// `*clock` for `duration`, capturing from `captureStart` on, and advances `*clock`.
-static void feedLive(TSMuxer *muxer, uint64_t *clock, uint64_t captureStart, uint64_t duration,
-                     uint64_t videoLatency, uint64_t audioLatency, NSUInteger videoBytes)
+static void feedLiveStamped(TSMuxer *muxer, uint64_t *clock, uint64_t captureStart, uint64_t duration,
+                            uint64_t videoLatency, uint64_t audioLatency, NSUInteger videoBytes,
+                            int64_t videoDtsOffset, int64_t stampOffset)
 {
     const uint64_t end = *clock + duration;
     uint64_t nextVideo = captureStart, nextAudio = captureStart;
     while (*clock < end) {
         *clock += 10 * kMs;
-        while (nextAudio + audioLatency <= *clock) {
-            [muxer enqueueAccessUnit:makeAU(kAudioPid, nextAudio, 0, 300)];
+        while (audioLatency != UINT64_MAX && nextAudio + audioLatency <= *clock) {
+            [muxer enqueueAccessUnit:makeAU(kAudioPid, nextAudio + stampOffset, 0, 300)];
             nextAudio += 20 * kMs;
         }
         while (nextVideo + videoLatency <= *clock) {
-            [muxer enqueueAccessUnit:makeAU(kVideoPid, nextVideo, 0, videoBytes)];
+            [muxer enqueueAccessUnit:makeAU(kVideoPid, nextVideo + stampOffset, videoDtsOffset, videoBytes)];
             nextVideo += 40 * kMs;
         }
         [muxer tick];
     }
+}
+
+static void feedLive(TSMuxer *muxer, uint64_t *clock, uint64_t captureStart, uint64_t duration,
+                     uint64_t videoLatency, uint64_t audioLatency, NSUInteger videoBytes)
+{
+    feedLiveStamped(muxer, clock, captureStart, duration, videoLatency, audioLatency, videoBytes, 0, 0);
+}
+
+/// The PCR (90 kHz) at a packet: the first PCR at or after it. A packet's own PCR time lies
+/// before that by at most one PCR interval, so a lead measured against it errs on the low side.
+/// -1 for a packet before the first PCR (the PCR rides the video PID, so it starts with the first
+/// video access unit), after the last, or before a discontinuity (whose PCR is on a new time base).
+static int64_t pcrAtOrAfter(TSTimeline *timeline, NSUInteger index)
+{
+    if (timeline.pcrs.count == 0 || timeline.pcrs.firstObject.index > index) return -1;
+    for (TSTimelinePcr *pcr in timeline.pcrs) {
+        if (pcr.index >= index) return pcr.discontinuity && pcr.index > index ? -1 : (int64_t)(pcr.value / 300);
+    }
+    return -1;
+}
+
+/// Checks that every PES's PTS leads the PCR at its packet by the delay less its latency (video
+/// 400 ms, audio 30 ms here). Measured against the next PCR, a lead may come out up to one PCR
+/// interval (30 ms), a tick (10 ms) and the pacer's few packets low. In CBR it may also come out
+/// up to a tick and a packet high: a tick paces out the time since the previous one (to whole
+/// packets), so an access unit enqueued at a tick can be packetized at a transport time up to
+/// that much before its arrival.
+/// The 33-bit 90 kHz clock of PTS, DTS and the PCR base wraps every 2^33 ticks (about 26.5 h).
+static const int64_t kWrap33 = 1LL << 33;
+
+/// a - b on the 33-bit clock, in -2^32 ..< 2^32: a timestamp that has wrapped while the PCR has not
+/// yet still leads it.
+static int64_t diff33(int64_t a, int64_t b)
+{
+    const int64_t d = (a - b) & (kWrap33 - 1);
+    return d >= kWrap33 / 2 ? d - kWrap33 : d;
+}
+
+/// Returns how many PES were checked, by PID. Checks the PES from packet `fromIndex` on.
+static NSDictionary<NSNumber*, NSNumber*> *checkLeadsFrom(TSTimeline *timeline, int64_t delayMs, NSString *what,
+                                                          NSUInteger fromIndex)
+{
+    NSUInteger video = 0, audio = 0;
+    for (TSTimelinePes *pes in timeline.pes) {
+        if (pes.index < fromIndex) continue;
+        const int64_t pcr = pcrAtOrAfter(timeline, pes.index);
+        if (pcr < 0) continue;
+        const int64_t lead = diff33(pes.pts, pcr);
+        const int64_t expected = (delayMs - (pes.pid == kVideoPid ? 400 : 30)) * 90;
+        XCTAssertLessThanOrEqual(lead, expected + 11 * 90, @"%@: PID %u PTS %lld leads the PCR by %.1f ms",
+                                 what, pes.pid, pes.pts, lead / 90.0);
+        XCTAssertGreaterThanOrEqual(lead, expected - 50 * 90, @"%@: PID %u PTS %lld leads the PCR by %.1f ms",
+                                    what, pes.pid, pes.pts, lead / 90.0);
+        if (pes.dts >= 0) {
+            XCTAssertGreaterThanOrEqual(diff33(pes.dts, pcr), 0, @"%@: DTS %lld behind the PCR", what, pes.dts);
+        }
+        if (pes.pid == kVideoPid) video++; else audio++;
+    }
+    return @{ @(kVideoPid): @(video), @(kAudioPid): @(audio) };
+}
+
+static NSDictionary<NSNumber*, NSNumber*> *checkLeads(TSTimeline *timeline, int64_t delayMs, NSString *what)
+{
+    return checkLeadsFrom(timeline, delayMs, what, 0);
+}
+
+/// The muxer's warnings about the presentation delay while `block` runs.
+static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
+{
+    NSMutableArray<NSString*> *warnings = [NSMutableArray array];
+    NSLock *lock = [[NSLock alloc] init];
+    const TSLogLevel level = [TSLog currentLevel];
+    if (level < TSLogLevelWarn) [TSLog setLevel:TSLogLevelWarn];
+    [TSLog setLogSinkBlock:^(TSLogLevel logLevel, NSString *className, NSString *message, NSTimeInterval timestamp) {
+        if (logLevel == TSLogLevelWarn && [message containsString:@"presentation delay"]) {
+            [lock lock];
+            [warnings addObject:message];
+            [lock unlock];
+        }
+    }];
+    block();
+    [TSLog setLogSinkBlock:nil];
+    if (level < TSLogLevelWarn) [TSLog setLevel:level];
+    [lock lock];
+    NSArray<NSString*> *result = [warnings copy];
+    [lock unlock];
+    return result;
 }
 
 #pragma mark - Tests
@@ -397,6 +485,305 @@ static void feedLive(TSMuxer *muxer, uint64_t *clock, uint64_t captureStart, uin
         feedLive(a, &clockA, clockA, 300 * kMs, 100 * kMs, 30 * kMs, 2000);
         feedLive(b, &clockB, clockB, 300 * kMs, 100 * kMs, 30 * kMs, 2000);
         XCTAssertEqualObjects(plain.packets, resumed.packets, @"rate %@", rate);
+    }
+}
+
+#pragma mark Presentation delay
+
+/// With a presentation delay, an access unit is presented that long after its capture on the
+/// PCR's clock, whatever comes first: every PTS leads the PCR at its packet by the delay less
+/// the time from capture to that packet (its encode latency, plus the queue and the pacer).
+/// Here video leaves its encoder 400 ms after capture and audio 30 ms after; the first access
+/// unit muxed is audio. (checkLeads says how close the measurement gets.)
+-(void)assertLeadsWithDelay:(NSUInteger)delayMs rateKbps:(NSUInteger)rate
+{
+    TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+    __block uint64_t clock = 5000 * kMs;
+    TSMuxerSettings *settings = makeTimelineSettings(rate);
+    settings.presentationDelayMs = delayMs;
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+    [muxer tick];
+    // Video with a DTS 40 ms before its PTS, as with B-frames.
+    feedLiveStamped(muxer, &clock, clock, 2000 * kMs, 400 * kMs, 30 * kMs, 2000, 40 * (int64_t)kMs, 0);
+
+    TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+    NSDictionary<NSNumber*, NSNumber*> *checked = checkLeads(timeline, (int64_t)delayMs,
+                                                             [NSString stringWithFormat:@"rate %lu", (unsigned long)rate]);
+    XCTAssertGreaterThan(checked[@(kVideoPid)].unsignedIntegerValue, 35u);
+    XCTAssertGreaterThan(checked[@(kAudioPid)].unsignedIntegerValue, 60u);
+    for (TSTimelinePes *pes in timeline.pes) {
+        if (pes.pid == kVideoPid) XCTAssertEqual(pes.pts - pes.dts, 40 * 90);
+    }
+}
+
+-(void)test_presentationDelay_everyTimestampLeadsThePcrByTheDelayLessItsLatency_cbr
+{
+    [self assertLeadsWithDelay:800 rateKbps:5000];
+}
+
+-(void)test_presentationDelay_everyTimestampLeadsThePcrByTheDelayLessItsLatency_vbr
+{
+    [self assertLeadsWithDelay:800 rateKbps:0];
+}
+
+/// The anchor follows the delay, not the order: video first gives the same leads.
+-(void)test_presentationDelay_videoFirst_sameLeads
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+        __block uint64_t clock = 5000 * kMs;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+        settings.presentationDelayMs = 800;
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+        [muxer tick];
+        // Video only for its first 400 ms, so the first access unit muxed is video, with a DTS 40 ms
+        // before its PTS (B-frames): the anchor's candidate is that DTS.
+        const uint64_t captureStart = clock;
+        feedLiveStamped(muxer, &clock, captureStart, 600 * kMs, 400 * kMs, UINT64_MAX, 2000, 40 * (int64_t)kMs, 0);
+        feedLiveStamped(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000, 40 * (int64_t)kMs, 0);
+        TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+        XCTAssertEqual(timeline.pes.firstObject.pid, kVideoPid);
+        for (TSTimelinePes *pes in timeline.pes) {
+            if (pes.pid == kVideoPid) XCTAssertEqual(pes.pts - pes.dts, 40 * 90, @"rate %@", rate);
+        }
+        NSDictionary<NSNumber*, NSNumber*> *checked = checkLeads(timeline, 800, [NSString stringWithFormat:@"rate %@", rate]);
+        XCTAssertGreaterThanOrEqual(checked[@(kVideoPid)].unsignedIntegerValue, 10u);
+        XCTAssertGreaterThanOrEqual(checked[@(kAudioPid)].unsignedIntegerValue, 20u);
+    }
+}
+
+/// A first access unit that comes later than the delay after its capture, or stamped on a clock
+/// that is behind, can't be presented that long after its capture: the muxer anchors at it, as
+/// without a delay (its DTS is PTS 0 at PCR 0, here with the PTS 40 ms on), and says so, rather
+/// than send a PTS behind the PCR, or one that wraps.
+-(void)test_presentationDelay_aFirstAccessUnitLaterThanTheDelay_anchorsAtIt
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        for (NSNumber *stampOffset in @[@0, @(-5000 * (int64_t)kMs)]) {
+            NSString *what = [NSString stringWithFormat:@"rate %@, stamps offset by %@ ns", rate, stampOffset];
+            TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+            __block uint64_t clock = 5000 * kMs;
+            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+            settings.presentationDelayMs = stampOffset.longLongValue == 0 ? 100 : 800;
+            TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+            NSArray<NSString*> *warnings = delayWarningsDuring(^{
+                feedLiveStamped(muxer, &clock, clock, 1000 * kMs, 400 * kMs, UINT64_MAX, 2000, 40 * (int64_t)kMs,
+                                stampOffset.longLongValue);
+            });
+            TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+            XCTAssertEqual(timeline.pes.firstObject.dts, 0, @"%@", what);
+            XCTAssertEqual(timeline.pes.firstObject.pts, 40 * 90, @"%@", what);
+            XCTAssertEqual(timeline.pcrs.firstObject.value, 0u, @"%@", what);
+            for (TSTimelinePes *pes in timeline.pes) {
+                XCTAssertLessThan(pes.pts, 2 * 90000, @"%@: no wrap", what);
+            }
+            XCTAssertEqual(warnings.count, 1u, @"%@: %@", what, warnings);
+        }
+    }
+}
+
+/// A first access unit stamped on a clock that is clearly ahead (more than a second) leads PCR 0
+/// by the delay, not by the delay plus the clock's offset, and the muxer says so: its DTS is PTS
+/// delay at PCR 0.
+-(void)test_presentationDelay_aFirstAccessUnitStampedOnAClockAhead_leadsByTheDelay
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        NSString *what = [NSString stringWithFormat:@"rate %@", rate];
+        TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+        __block uint64_t clock = 5000 * kMs;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+        settings.presentationDelayMs = 800;
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+        NSArray<NSString*> *warnings = delayWarningsDuring(^{
+            feedLiveStamped(muxer, &clock, clock, 1000 * kMs, 400 * kMs, UINT64_MAX, 2000, 0, 5000 * (int64_t)kMs);
+        });
+        TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+        XCTAssertEqual(timeline.pes.firstObject.pts, 800 * 90, @"%@", what);
+        XCTAssertEqual(timeline.pcrs.firstObject.value, 0u, @"%@", what);
+        XCTAssertEqual(timeline.pcrs.firstObject.index, timeline.pes.firstObject.index, @"%@", what);
+        for (TSTimelinePes *pes in timeline.pes) {
+            XCTAssertLessThan(pes.pts, 2 * 90000, @"%@: no wrap", what);
+        }
+        XCTAssertEqual(warnings.count, 1u, @"%@: %@", what, warnings);
+    }
+}
+
+/// In CBR the transport time trails the wall clock by up to the time since the last tick, so a
+/// first access unit stamped after the last tick seems to come before its stamp. That is not a
+/// foreign clock: when the ticks were starved for 200 ms just before it, the first unit leads PCR 0
+/// by the delay plus the starvation, and every later access unit still leads the PCR by the delay
+/// less its latency. (Clamping the first lead to the delay took the starvation off every lead.)
+-(void)test_presentationDelay_cbr_ticksStarvedBeforeTheFirstUnit_keepTheMargin
+{
+    TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+    __block uint64_t clock = 5000 * kMs;
+    TSMuxerSettings *settings = makeTimelineSettings(5000);
+    settings.presentationDelayMs = 800;
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+    [muxer tick];
+    // No tick for 200 ms; then a sound captured 40 ms ago, out of its encoder 30 ms after capture.
+    clock += 200 * kMs;
+    const uint64_t capture = clock - 40 * kMs;
+    [muxer enqueueAccessUnit:makeAU(kAudioPid, capture, 0, 300)];
+    NSArray<NSString*> *warnings = delayWarningsDuring(^{
+        clock += 10 * kMs;
+        [muxer tick];
+    });
+    const NSUInteger caughtUp = recorder.packets.count;
+    feedLive(muxer, &clock, capture + 20 * kMs, 2000 * kMs, 400 * kMs, 30 * kMs, 2000);
+
+    TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+    TSTimelinePes *first = timeline.pes.firstObject;
+    XCTAssertEqual(first.pid, kAudioPid);
+    // Muxed at transport time 0.6 ms (after the PAT and PMT) of a pacer that started at the first
+    // tick, 160 ms before the unit's capture: it leads PCR 0 by 800 + 160 - 0.6 ms.
+    XCTAssertEqualWithAccuracy((double)first.pts / 90.0, 800.0 + 160.0 - 0.6, 0.1);
+    XCTAssertEqual(warnings.count, 0u, @"%@", warnings);
+    NSDictionary<NSNumber*, NSNumber*> *checked = checkLeadsFrom(timeline, 800, @"after the starved tick", caughtUp);
+    XCTAssertGreaterThan(checked[@(kVideoPid)].unsignedIntegerValue, 35u);
+    XCTAssertGreaterThan(checked[@(kAudioPid)].unsignedIntegerValue, 60u);
+}
+
+/// The delay moves every timestamp by the same whole number of 90 kHz ticks: a 59.94 Hz frame
+/// grid (1501.5 ticks a frame) behind an audio unit stamped at an odd nanosecond keeps exactly the
+/// steps it has without a delay. Each timestamp is its offset from the first unit's, rounded half
+/// away from zero to a tick, plus the first unit's lead.
+-(void)test_presentationDelay_movesEveryTimestampByTheSameWholeTicks
+{
+    const uint64_t frameNanosNum = 1001ULL * 1000000000ULL; // a frame is frameNanosNum / 60000 ns
+    for (NSNumber *rate in @[@0, @5000]) {
+        NSMutableArray<TSTimeline*> *timelines = [NSMutableArray array];
+        uint64_t firstAudio = 0, firstVideo = 0;
+        for (NSNumber *delay in @[@0, @800]) {
+            TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+            __block uint64_t clock = 5000 * kMs;
+            TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+            settings.presentationDelayMs = delay.unsignedIntegerValue;
+            TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; }
+                                                      delegate:recorder];
+            [muxer tick];
+            firstAudio = clock + 1234567;      // an odd nanosecond
+            firstVideo = clock + 10 * kMs;
+            uint64_t audioIndex = 0, videoIndex = 0;
+            const uint64_t end = clock + 1500 * kMs;
+            while (clock < end) {
+                clock += 10 * kMs;
+                while (firstAudio + audioIndex * 20 * kMs + 30 * kMs <= clock) {
+                    [muxer enqueueAccessUnit:makeAU(kAudioPid, firstAudio + audioIndex * 20 * kMs, 0, 300)];
+                    audioIndex++;
+                }
+                for (;;) {
+                    const uint64_t stamp = firstVideo + (videoIndex * frameNanosNum + 30000) / 60000;
+                    if (stamp + 100 * kMs > clock) break;
+                    [muxer enqueueAccessUnit:makeAU(kVideoPid, stamp, 0, 2000)];
+                    videoIndex++;
+                }
+                [muxer tick];
+            }
+            [timelines addObject:[[TSTimeline alloc] initWithPackets:recorder.packets]];
+        }
+        TSTimeline *plain = timelines[0], *delayed = timelines[1];
+        XCTAssertEqual(plain.pes.count, delayed.pes.count, @"rate %@", rate);
+        XCTAssertEqual(plain.pes.firstObject.pid, kAudioPid, @"rate %@", rate);
+        XCTAssertEqual(plain.pes.firstObject.pts, 0, @"rate %@", rate);
+        const int64_t lead = delayed.pes.firstObject.pts;
+        XCTAssertGreaterThan(lead, 700 * 90, @"rate %@", rate);
+        uint64_t videoIndex = 0;
+        int64_t previousVideoPts = -1;
+        NSUInteger steps1501 = 0, steps1502 = 0;
+        for (NSUInteger i = 0; i < MIN(plain.pes.count, delayed.pes.count); i++) {
+            TSTimelinePes *a = plain.pes[i], *b = delayed.pes[i];
+            XCTAssertEqual(a.pid, b.pid, @"rate %@", rate);
+            XCTAssertEqual(b.pts - a.pts, lead, @"rate %@: PES %lu moved by %lld ticks, not %lld",
+                           rate, (unsigned long)i, b.pts - a.pts, lead);
+            if (a.pid != kVideoPid) continue;
+            const uint64_t stamp = firstVideo + (videoIndex * frameNanosNum + 30000) / 60000;
+            const int64_t offsetNanos = (int64_t)(stamp - firstAudio);
+            const int64_t expected = (offsetNanos * 9 + 50000) / 100000;
+            XCTAssertEqual(a.pts, expected, @"rate %@: video %llu without a delay", rate, videoIndex);
+            XCTAssertEqual(b.pts, expected + lead, @"rate %@: video %llu with the delay", rate, videoIndex);
+            if (previousVideoPts >= 0) {
+                const int64_t step = b.pts - previousVideoPts;
+                if (step == 1501) steps1501++; else if (step == 1502) steps1502++;
+                else XCTFail(@"rate %@: video step %lld", rate, step);
+            }
+            previousVideoPts = b.pts;
+            videoIndex++;
+        }
+        XCTAssertGreaterThan(videoIndex, 60u, @"rate %@", rate);
+        XCTAssertLessThanOrEqual(llabs((int64_t)steps1501 - (int64_t)steps1502), 1, @"rate %@: steps alternate", rate);
+    }
+}
+
+/// The 33-bit wrap: PTS, DTS and the PCR base wrap every 2^33 ticks (about 26.5 h), all from the
+/// same anchor, so the PTS wraps the lead before the PCR and still leads it. Reached by a resume
+/// (the PCR moves on by the pause) a second before the PCR wraps.
+-(void)test_presentationDelay_holdsAcrossThe33BitWrap
+{
+    const uint64_t wrapNanos = (uint64_t)kWrap33 * 100000ULL / 9ULL; // 2^33 ticks of 90 kHz
+    for (NSNumber *rate in @[@0, @5000]) {
+        NSString *what = [NSString stringWithFormat:@"rate %@", rate];
+        TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+        const uint64_t start = 5000 * kMs;
+        __block uint64_t clock = start;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+        settings.presentationDelayMs = 800;
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+        [muxer tick];
+        feedLiveStamped(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000, 40 * (int64_t)kMs, 0);
+        clock = start + wrapNanos - 1000 * kMs;
+        [muxer resumeAfterPause];
+        const NSUInteger resumed = recorder.packets.count;
+        feedLiveStamped(muxer, &clock, clock, 2500 * kMs, 400 * kMs, 30 * kMs, 2000, 40 * (int64_t)kMs, 0);
+
+        TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+        NSDictionary<NSNumber*, NSNumber*> *checked = checkLeadsFrom(timeline, 800, what, resumed);
+        XCTAssertGreaterThan(checked[@(kVideoPid)].unsignedIntegerValue, 40u, @"%@", what);
+        XCTAssertGreaterThan(checked[@(kAudioPid)].unsignedIntegerValue, 90u, @"%@", what);
+        // Both wrapped within the window, the PTS first.
+        NSUInteger ptsWrapIndex = NSNotFound, pcrWrapIndex = NSNotFound;
+        int64_t previousPts = -1;
+        for (TSTimelinePes *pes in timeline.pes) {
+            if (pes.index < resumed || pes.pid != kVideoPid) continue;
+            if (previousPts >= 0 && pes.pts < previousPts && ptsWrapIndex == NSNotFound) ptsWrapIndex = pes.index;
+            previousPts = pes.pts;
+        }
+        uint64_t previousPcr = 0;
+        BOOL seenAfter = NO;
+        for (TSTimelinePcr *pcr in timeline.pcrs) {
+            if (pcr.index < resumed) continue;
+            if (seenAfter && pcr.value < previousPcr && pcrWrapIndex == NSNotFound) {
+                XCTAssertFalse(pcr.discontinuity, @"%@: the wrap is no discontinuity", what);
+                pcrWrapIndex = pcr.index;
+            }
+            previousPcr = pcr.value;
+            seenAfter = YES;
+        }
+        XCTAssertNotEqual(ptsWrapIndex, (NSUInteger)NSNotFound, @"%@: the PTS wrapped", what);
+        XCTAssertNotEqual(pcrWrapIndex, (NSUInteger)NSNotFound, @"%@: the PCR wrapped", what);
+        XCTAssertLessThan(ptsWrapIndex, pcrWrapIndex, @"%@: the PTS wraps first", what);
+        XCTAssertEqual(timeline.unflaggedContinuityErrors, 0u, @"%@", what);
+    }
+}
+
+/// The delay holds across a resume: the PCR moves on by the pause, as the capture clock does.
+-(void)test_presentationDelay_holdsAcrossAResume
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+        __block uint64_t clock = 5000 * kMs;
+        TSMuxerSettings *settings = makeTimelineSettings(rate.unsignedIntegerValue);
+        settings.presentationDelayMs = 800;
+        TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
+        [muxer tick];
+        feedLive(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000);
+        clock += 60000 * kMs;
+        [muxer resumeAfterPause];
+        feedLive(muxer, &clock, clock, 600 * kMs, 400 * kMs, 30 * kMs, 2000);
+        TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
+        NSDictionary<NSNumber*, NSNumber*> *checked = checkLeads(timeline, 800, [NSString stringWithFormat:@"rate %@", rate]);
+        XCTAssertGreaterThanOrEqual(checked[@(kVideoPid)].unsignedIntegerValue, 10u);
+        XCTAssertGreaterThanOrEqual(checked[@(kAudioPid)].unsignedIntegerValue, 30u);
     }
 }
 

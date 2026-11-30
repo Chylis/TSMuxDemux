@@ -31,6 +31,7 @@
     copy.pcrIntervalMs = self.pcrIntervalMs;
     copy.targetBitrateKbps = self.targetBitrateKbps;
     copy.maxNumQueuedAccessUnits = self.maxNumQueuedAccessUnits;
+    copy.presentationDelayMs = self.presentationDelayMs;
     return copy;
 }
 
@@ -88,8 +89,9 @@ typedef struct {
 
 @interface TSMuxer() {
     TSPcrState _pcr;
-    /// DTS/PTS of the first access unit — subtracted from all DTS/PTS so that timestamps
-    /// start from zero, aligning them with the PCR clock (which also starts from zero).
+    /// Subtracted from all DTS/PTS, set when the first access unit is muxed (PCR 0). Without a
+    /// presentation delay: that access unit's DTS (or PTS), so timestamps start from zero with the
+    /// PCR. With one: the wall-clock time the delay before PCR 0 (see ptsAnchorForFirstTimestamp:).
     CMTime _ptsAnchor;
 }
 
@@ -466,7 +468,7 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
     if (CMTIME_IS_INVALID(_ptsAnchor)) {
         const CMTime candidate = CMTIME_IS_VALID(accessUnit.dts) ? accessUnit.dts : accessUnit.pts;
         if (CMTIME_IS_VALID(candidate)) {
-            _ptsAnchor = candidate;
+            _ptsAnchor = [self ptsAnchorForFirstTimestamp:candidate transportNanos:nowNanos];
             _pcr.pcrAnchorNanos = nowNanos;
         }
     }
@@ -634,6 +636,61 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
 
 #pragma mark - PCR
 
+/// The wall-clock time of a transport time: in VBR they are the same; in CBR transport time is
+/// virtual (the bytes sent at the target rate, plus the pauses skipped), counted from the first tick.
+-(uint64_t)wallClockNanosOfTransportTime:(uint64_t)transportNanos
+{
+    return _settings.targetBitrateKbps > 0 ? self.startTimeWallClockNanos + transportNanos : transportNanos;
+}
+
+/// How far ahead of the wall clock a first access unit's timestamp may be before it is taken for
+/// a stamp on another clock. In CBR, transport time trails the wall clock by the time since the
+/// last tick (a tick paces out from about where the previous one ended), so a first unit stamped
+/// after the last tick seems to be muxed before its timestamp, by up to how long the ticks were
+/// late. Ticks come every few milliseconds, and ones starved for a second mean the stream is not
+/// working; a stamp on another clock (another epoch) is off by far more. A clock less than this
+/// ahead can't be told from the pacer's lag; it gives a first lead of at most the delay plus this,
+/// still far from a wrap (26.5 h).
+static const int64_t kForeignClockAheadNanos = 1000000000;
+
+/// The anchor subtracted from every PTS and DTS, given the first access unit's DTS (or PTS) and
+/// the transport time it is muxed at, which becomes PCR 0.
+/// With a presentation delay, the anchor is the wall-clock time the delay before PCR 0, so that an
+/// access unit stamped on the wall clock is presented the delay after its stamp, whatever comes
+/// first (audio with a short latency, or video with a long one). It is kept a whole number of
+/// 90 kHz ticks from the first timestamp, so frame-grid stamps convert with the same rounding as
+/// with the first timestamp as anchor. The first access unit's lead is clamped, with a warning:
+/// - one muxed later than the delay after its stamp (or stamped on a clock that is behind) anchors
+///   at itself, as without a delay, rather than give a PTS behind the PCR;
+/// - one stamped more than kForeignClockAheadNanos ahead (on another clock) leads by the delay,
+///   rather than by the delay plus the clock's offset, which could wrap.
+/// A first unit less than that ahead (the CBR pacer's lag) is not clamped: clamping it would take
+/// the lag off every later access unit's lead.
+-(CMTime)ptsAnchorForFirstTimestamp:(CMTime)first transportNanos:(uint64_t)transportNanos
+{
+    if (_settings.presentationDelayMs == 0) {
+        return first;
+    }
+    const int64_t wallNanos = (int64_t)[self wallClockNanosOfTransportTime:transportNanos];
+    const int64_t firstNanos = CMTimeConvertScale(first, 1000000000, kCMTimeRoundingMethod_RoundHalfAwayFromZero).value;
+    const int64_t latencyNanos = wallNanos - firstNanos;
+    const int64_t delayNanos = (int64_t)_settings.presentationDelayMs * 1000000;
+    int64_t leadNanos = delayNanos - latencyNanos;
+    if (leadNanos < 0) {
+        TSLogWarn(@"The first access unit was muxed %lld ms after its timestamp, later than the presentation delay"
+                  " (%lu ms), or it is stamped on another clock: timestamps are anchored at it",
+                  latencyNanos / 1000000, (unsigned long)_settings.presentationDelayMs);
+        leadNanos = 0;
+    } else if (latencyNanos < -kForeignClockAheadNanos) {
+        TSLogWarn(@"The first access unit's timestamp is %lld ms ahead of the wall clock, so it is stamped on another"
+                  " clock: it leads PCR 0 by the presentation delay (%lu ms)",
+                  -latencyNanos / 1000000, (unsigned long)_settings.presentationDelayMs);
+        leadNanos = delayNanos;
+    }
+    const int64_t leadTicks = (leadNanos * 9 + 50000) / 100000; // nanoseconds to 90 kHz, rounded
+    return CMTimeSubtract(first, CMTimeMake(leadTicks, 90000));
+}
+
 /// Whether a standalone PCR should be emitted now.
 /// Checks both timing (PCR interval elapsed) and readiness (payload must have been emitted on shared PIDs).
 /// CC is always _pcr.lastEmittedCc (zero-initialized for dedicated PIDs, updated by emitPacket: for shared PIDs).
@@ -652,8 +709,8 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
 }
 
 /// Whether the PCR interval has elapsed and a PCR should be emitted.
-/// Deferred until the PCR  anchor (pcr time when first AU was processed) is established,
-/// so that PCR=0 aligns with PTS=0 in the output stream.
+/// Deferred until the PCR anchor (pcr time when first AU was processed) is established,
+/// so that PCR=0 aligns with the timestamps' anchor in the output stream.
 -(BOOL)isTimeToSendPcr:(uint64_t)nowNanos
 {
     if (_pcr.pcrAnchorNanos == 0) return NO;
