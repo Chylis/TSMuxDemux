@@ -62,6 +62,9 @@ typedef struct {
     uint64_t pcrAnchorNanos;
     /// CC of the last emitted packet on this PID. Updated by emitPacket:.
     uint8_t lastEmittedCc;
+    /// The next PCR starts a new time base (after a pause, see resumeAfterPause): it is due at
+    /// once and its packet carries the discontinuity indicator.
+    BOOL discontinuityPending;
 } TSPcrState;
 
 /// A packetized TS packet with metadata extracted at creation time,
@@ -106,6 +109,10 @@ typedef struct {
 /// CBR state
 @property(nonatomic) uint64_t numTsPacketsEmitted;
 @property(nonatomic) uint64_t startTimeWallClockNanos;
+/// Wall-clock time the pacer skipped at resumes (resumeAfterPause): the pauses, which are not
+/// padded with null packets. Transport time still counts them, so the PCR keeps pace with the
+/// wall clock (and with timestamps taken from it).
+@property(nonatomic) uint64_t cbrSkippedNanos;
 
 /// TS packets waiting to be paced out at the CBR rate. Contains packets from at most
 /// one AU at a time (single PID) — fully drained before the next AU is packetized.
@@ -311,6 +318,50 @@ typedef struct {
     [self maybeLogStats];
 }
 
+-(void)resumeAfterPause
+{
+    const BOOL isCBR = _settings.targetBitrateKbps > 0;
+    // Nothing has gone out yet (the first start): the first tick anchors everything.
+    if (isCBR ? self.startTimeWallClockNanos == 0 : _pcr.lastEmissionTimeNanos == kNeverSent) {
+        return;
+    }
+
+    // What is still waiting was captured before the pause; sent after it, it would be a pause
+    // late. Drop it, and flag the PIDs it was on (an access unit cut short leaves a gap in the
+    // continuity counter). On the PCR PID the PCR's own discontinuity indicator covers it: that
+    // PID's continuity counter resumes from the last packetized one.
+    if (self.pendingTsPackets.count > 0) {
+        TSPacketizedPacket *last = self.pendingTsPackets.lastObject;
+        if (last.pid == _pcr.pid) {
+            _pcr.lastEmittedCc = last.cc;
+        } else {
+            [self.discontinuousPids addObject:@(last.pid)];
+        }
+        [self.pendingTsPackets removeAllObjects];
+    }
+    for (TSAccessUnit *au in self.accessUnits) {
+        if (au.pid != _pcr.pid) {
+            [self.discontinuousPids addObject:@(au.pid)];
+        }
+    }
+    [self.accessUnits removeAllObjects];
+
+    if (isCBR) {
+        // Re-anchor the pacer: what it owes for the pause is skipped, not sent as null packets.
+        const uint64_t nowNanos = self.wallClockNanos();
+        const uint64_t pacedNanos = nowNanos - self.startTimeWallClockNanos - self.cbrSkippedNanos;
+        const uint64_t sentNanos = [self cbrNanosOfPacketsEmitted];
+        if (pacedNanos > sentNanos) {
+            self.cbrSkippedNanos += pacedNanos - sentNanos;
+        }
+    }
+
+    // Transport time jumped by the pause: the next PCR starts a new time base.
+    if (_pcr.lastEmissionTimeNanos != kNeverSent) {
+        _pcr.discontinuityPending = YES;
+    }
+}
+
 #pragma mark - Stats
 
 -(void)maybeLogStats
@@ -434,6 +485,8 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
     if (accessUnit.pid == _pcr.pid && [self isTimeToSendPcr:nowNanos]) {
         [self calculatePcr:nowNanos base:&pcrBase ext:&pcrExt];
         _pcr.lastEmissionTimeNanos = nowNanos;
+        discontinuity = discontinuity || _pcr.discontinuityPending;
+        _pcr.discontinuityPending = NO;
     }
 
     NSMutableArray<TSPacketizedPacket*> *packets = [NSMutableArray array];
@@ -483,17 +536,18 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
         if (self.accessUnits.count) {
             TSAccessUnit *au = self.accessUnits[0];
             [self.accessUnits removeObjectAtIndex:0];
+            // After a resume, the PCR that starts the new time base goes before any PES stamped in
+            // it (ISO 13818-1 §2.4.3.5), as in CBR. An access unit on the PCR PID carries it inline.
+            if (_pcr.discontinuityPending && au.pid != _pcr.pid && [self shouldSendStandalonePcr:nowNanos]) {
+                [self emitStandalonePcr:nowNanos];
+            }
             for (TSPacketizedPacket *packet in [self packetizeAccessUnit:au nowNanos:nowNanos]) {
                 [self emitPacket:packet];
             }
         }
 
         if ([self shouldSendStandalonePcr:nowNanos]) {
-            const uint8_t cc = _pcr.lastEmittedCc;
-            [self emitPacket:[TSPacketizedPacket packetWithData:[self packetizeStandalonePcr:nowNanos cc:cc]
-                                                           pid:_pcr.pid
-                                                            cc:cc]];
-            _pcr.lastEmissionTimeNanos = nowNanos;
+            [self emitStandalonePcr:nowNanos];
         }
 
     } while (self.accessUnits.count);
@@ -510,17 +564,23 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
 -(uint64_t)expectedPacketCount:(uint64_t)nowNanos
 {
     NSAssert(_settings.targetBitrateKbps > 0, @"expectedPacketCount requires CBR mode");
-    const double elapsedSeconds = (double)(nowNanos - self.startTimeWallClockNanos) / 1e9;
+    const double elapsedSeconds = (double)(nowNanos - self.startTimeWallClockNanos - self.cbrSkippedNanos) / 1e9;
     const double targetBytesPerSecond = (double)_settings.targetBitrateKbps * 1e3 / 8.0;
     const double targetPacketsPerSecond = targetBytesPerSecond / (double)TS_PACKET_SIZE_188;
     return (uint64_t)(targetPacketsPerSecond * elapsedSeconds);
 }
 
-/// Virtual stream time in nanoseconds, derived from packet count and target bitrate (in CBR, the byte counter is the clock.)
-/// Represents the time a receiver would perceive when reading at the target CBR.
+/// Virtual stream time in nanoseconds, derived from packet count and target bitrate (in CBR, the byte counter is the clock),
+/// plus the pauses skipped at resumes. Represents the time a receiver would perceive when reading at the target CBR.
 -(uint64_t)cbrNanosElapsed
 {
-    NSAssert(_settings.targetBitrateKbps > 0, @"cbrNanosElapsed requires CBR mode");
+    return [self cbrNanosOfPacketsEmitted] + self.cbrSkippedNanos;
+}
+
+/// How long the packets emitted so far take at the target bitrate.
+-(uint64_t)cbrNanosOfPacketsEmitted
+{
+    NSAssert(_settings.targetBitrateKbps > 0, @"cbrNanosOfPacketsEmitted requires CBR mode");
     const double totalBitsEmitted = self.numTsPacketsEmitted * TS_PACKET_SIZE_188 * 8.0;
     const double targetBitsPerSecond = (double)_settings.targetBitrateKbps * 1000.0;
     const double seconds = totalBitsEmitted / targetBitsPerSecond;
@@ -551,11 +611,7 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
         }
 
         if ([self shouldSendStandalonePcr:nowNanos]) {
-            const uint8_t cc = _pcr.lastEmittedCc;
-            [self emitPacket:[TSPacketizedPacket packetWithData:[self packetizeStandalonePcr:nowNanos cc:cc]
-                                                           pid:_pcr.pid
-                                                            cc:cc]];
-            _pcr.lastEmissionTimeNanos = nowNanos;
+            [self emitStandalonePcr:nowNanos];
             continue;
         }
 
@@ -601,19 +657,25 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
 -(BOOL)isTimeToSendPcr:(uint64_t)nowNanos
 {
     if (_pcr.pcrAnchorNanos == 0) return NO;
+    if (_pcr.discontinuityPending) return YES;
     return isIntervalElapsed(_pcr.lastEmissionTimeNanos, _settings.pcrIntervalMs * 1000000ULL, nowNanos);
 }
 
--(NSData * _Nonnull)packetizeStandalonePcr:(uint64_t)nowNanos cc:(uint8_t)cc
+-(void)emitStandalonePcr:(uint64_t)nowNanos
 {
     uint64_t pcrBase;
     uint16_t pcrExt;
     [self calculatePcr:nowNanos base:&pcrBase ext:&pcrExt];
 
-    return [TSPacket pcrPacketDataWithPid:_pcr.pid
-                       continuityCounter:cc
-                                 pcrBase:pcrBase
-                                  pcrExt:pcrExt];
+    const uint8_t cc = _pcr.lastEmittedCc;
+    NSData *data = [TSPacket pcrPacketDataWithPid:_pcr.pid
+                                continuityCounter:cc
+                                          pcrBase:pcrBase
+                                           pcrExt:pcrExt
+                                discontinuityFlag:_pcr.discontinuityPending];
+    _pcr.discontinuityPending = NO;
+    _pcr.lastEmissionTimeNanos = nowNanos;
+    [self emitPacket:[TSPacketizedPacket packetWithData:data pid:_pcr.pid cc:cc]];
 }
 
 /// Computes PCR base (90 kHz, 33-bit) and extension (27 MHz remainder, 0-299)

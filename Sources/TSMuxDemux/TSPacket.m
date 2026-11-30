@@ -538,6 +538,19 @@
                        pcrBase:(uint64_t)pcrBase
                         pcrExt:(uint16_t)pcrExt
 {
+    return [self pcrPacketDataWithPid:pid
+                    continuityCounter:continuityCounter
+                              pcrBase:pcrBase
+                               pcrExt:pcrExt
+                    discontinuityFlag:NO];
+}
+
++(NSData*)pcrPacketDataWithPid:(uint16_t)pid
+             continuityCounter:(uint8_t)continuityCounter
+                       pcrBase:(uint64_t)pcrBase
+                        pcrExt:(uint16_t)pcrExt
+             discontinuityFlag:(BOOL)discontinuityFlag
+{
     // Build header: adaptation-field-only (0x20), no payload
     TSPacketHeader *header = [[TSPacketHeader alloc] initWithSyncByte:TS_PACKET_HEADER_SYNC_BYTE
                                                                   tei:NO
@@ -551,7 +564,7 @@
     // Build adaptation field: PCR + stuffing to fill 188 bytes. remainingPayloadSize=0 → fills entire packet.
     TSAdaptationField *af = [TSAdaptationField initWithPcrBase:pcrBase
                                                         pcrExt:pcrExt
-                                             discontinuityFlag:NO
+                                             discontinuityFlag:discontinuityFlag
                                               randomAccessFlag:NO
                                           remainingPayloadSize:0];
     

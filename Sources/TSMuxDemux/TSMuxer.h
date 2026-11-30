@@ -88,4 +88,16 @@
 /// Not thread safe — call from the same thread/queue as enqueueAccessUnit:.
 -(void)tick;
 
+/// Call before ticking again after a pause: the caller stopped calling tick (its source stopped)
+/// and now starts again. Not needed before the first tick.
+/// - What is still queued or part-sent was captured before the pause, so it is dropped, not sent
+///   a pause late; the PIDs it was on carry the discontinuity indicator on their next packet.
+/// - CBR: the pacing clock is re-anchored, so the pause is not padded afterwards with null
+///   packets (the pacer would otherwise catch it all up in one go: about 260 MB after a minute at
+///   35 Mbps). Transport time moves on by the pause, so the PCR stays in step with the wall clock.
+/// - Both modes: the PCR has jumped by the pause, so the next PCR is sent at once, before any PES
+///   stamped in the new time base, and carries the discontinuity indicator (ISO 13818-1 §2.4.3.5).
+/// Not thread safe — call from the same thread/queue as tick.
+-(void)resumeAfterPause;
+
 @end

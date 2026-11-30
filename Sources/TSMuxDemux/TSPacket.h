@@ -145,4 +145,12 @@ typedef void (^OnTsPacketDataCallback)(NSData * _Nonnull, uint16_t pid, uint8_t 
                                     pcrBase:(uint64_t)pcrBase
                                      pcrExt:(uint16_t)pcrExt;
 
+/// The same, with the discontinuity indicator set when `discontinuityFlag` is YES: this PCR
+/// starts a new time base (ISO 13818-1 §2.4.3.5), as after a pause (TSMuxer resumeAfterPause).
++(NSData* _Nonnull)pcrPacketDataWithPid:(uint16_t)pid
+                          continuityCounter:(uint8_t)continuityCounter
+                                    pcrBase:(uint64_t)pcrBase
+                                     pcrExt:(uint16_t)pcrExt
+                          discontinuityFlag:(BOOL)discontinuityFlag;
+
 @end
