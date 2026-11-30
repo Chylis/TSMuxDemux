@@ -46,6 +46,7 @@
                 sectionLength:sectionDataExcludingCrc.length + PSI_CRC_LEN
                 sectionDataExcludingCrc:sectionDataExcludingCrc
                 crc:0];
+        _elementaryStreams = [TSProgramMapTable elementaryStreamsFromPSI:_psi];
     }
     return self;
 }
@@ -153,6 +154,7 @@
     self = [super init];
     if (self) {
         _psi = psi;
+        _elementaryStreams = [TSProgramMapTable elementaryStreamsFromPSI:psi];
     }
     
     return self;
@@ -175,13 +177,18 @@
     return TSBitReaderReadBits(&reader, 13);
 }
 
--(uint16_t)programInfoLength
+static uint16_t programInfoLengthOf(TSProgramSpecificInformationTable *psi)
 {
-    if (self.psi.sectionDataExcludingCrc.length < 9) return 0;
+    if (psi.sectionDataExcludingCrc.length < 9) return 0;
     TSBitReader reader = TSBitReaderMakeWithBytes(
-        (const uint8_t *)self.psi.sectionDataExcludingCrc.bytes + 7, 2);
+        (const uint8_t *)psi.sectionDataExcludingCrc.bytes + 7, 2);
     TSBitReaderSkipBits(&reader, 4);  // reserved
     return TSBitReaderReadBits(&reader, 12);
+}
+
+-(uint16_t)programInfoLength
+{
+    return programInfoLengthOf(self.psi);
 }
 
 -(NSArray<TSDescriptor*> * _Nullable)programDescriptors
@@ -231,21 +238,23 @@
 
 -(NSSet<TSElementaryStream*> * _Nonnull)elementaryStreams
 {
-    if (_elementaryStreams) {
-        return _elementaryStreams;
-    }
+    return _elementaryStreams;
+}
 
+/// Decoded once, in the initialiser: the table is immutable, so any thread may read it (the
+/// demuxer's queue and a delegate's hop to another thread at the same time).
++(NSSet<TSElementaryStream*> * _Nonnull)elementaryStreamsFromPSI:(TSProgramSpecificInformationTable*)psi
+{
     NSMutableSet *result = [NSMutableSet set];
-    NSUInteger esDataStart = 9 + self.programInfoLength;
-    NSUInteger dataLength = self.psi.sectionDataExcludingCrc.length;
+    NSUInteger esDataStart = 9 + programInfoLengthOf(psi);
+    NSUInteger dataLength = psi.sectionDataExcludingCrc.length;
 
     if (esDataStart >= dataLength) {
-        _elementaryStreams = result;
-        return _elementaryStreams;
+        return [result copy];
     }
 
     TSBitReader reader = TSBitReaderMakeWithBytes(
-        (const uint8_t *)self.psi.sectionDataExcludingCrc.bytes + esDataStart,
+        (const uint8_t *)psi.sectionDataExcludingCrc.bytes + esDataStart,
         dataLength - esDataStart);
 
     // Each ES entry requires at minimum 5 bytes (1 stream_type + 2 PID + 2 ES_info_length)
@@ -297,8 +306,7 @@
         [result addObject:stream];
     }
 
-    _elementaryStreams = result;
-    return _elementaryStreams;
+    return [result copy];
 }
 
 #pragma mark - Overridden

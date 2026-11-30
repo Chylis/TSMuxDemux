@@ -39,6 +39,7 @@
                 sectionLength:sectionDataExcludingCrc.length + PSI_CRC_LEN
                 sectionDataExcludingCrc:sectionDataExcludingCrc
                 crc:0];
+        _programmes = [TSProgramAssociationTable programmesFromPSI:_psi];
     }
     return self;
 }
@@ -97,6 +98,7 @@
     self = [super init];
     if (self) {
         _psi = psi;
+        _programmes = [TSProgramAssociationTable programmesFromPSI:psi];
     }
     
     return self;
@@ -123,23 +125,25 @@
 
 -(NSDictionary*)programmes
 {
-    if (_programmes) {
-        return _programmes;
-    }
+    return _programmes;
+}
 
+/// Decoded once, in the initialiser: the table is immutable, so any thread may read it (the
+/// demuxer's queue and a delegate's hop to another thread at the same time).
++(NSDictionary<ProgramNumber, PmtPid>*)programmesFromPSI:(TSProgramSpecificInformationTable*)psi
+{
     NSUInteger baseOffset = 5;
-    NSUInteger dataLength = self.psi.sectionDataExcludingCrc.length;
+    NSUInteger dataLength = psi.sectionDataExcludingCrc.length;
 
     // Validate minimum length to prevent unsigned underflow
     if (dataLength < baseOffset) {
         TSLogError(@"PAT section data too short: %lu bytes (need at least %lu)",
                    (unsigned long)dataLength, (unsigned long)baseOffset);
-        _programmes = @{};
-        return _programmes;
+        return @{};
     }
 
     TSBitReader reader = TSBitReaderMakeWithBytes(
-        (const uint8_t *)self.psi.sectionDataExcludingCrc.bytes + baseOffset,
+        (const uint8_t *)psi.sectionDataExcludingCrc.bytes + baseOffset,
         dataLength - baseOffset);
 
     const NSUInteger numberOfPrograms = (dataLength - baseOffset) / PROGRAM_BYTE_LENGTH;
@@ -160,8 +164,7 @@
         programPmtMap[@(programNumber)] = @(programPmtPid);
     }
 
-    _programmes = programPmtMap;
-    return _programmes;
+    return [programPmtMap copy];
 }
 
 
