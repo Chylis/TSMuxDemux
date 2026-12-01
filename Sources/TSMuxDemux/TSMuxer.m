@@ -97,6 +97,7 @@ typedef struct {
 
 @interface TSMuxer() {
     TSPcrState _pcr;
+    BOOL _started;
     /// Subtracted from all DTS/PTS, set when the first access unit is muxed (PCR 0). Without a
     /// presentation delay: that access unit's DTS (or PTS), so timestamps start from zero with the
     /// PCR. With one: the wall-clock time the delay before PCR 0 (see ptsAnchorForFirstTimestamp:).
@@ -327,6 +328,7 @@ static const NSUInteger kTSMuxerMaxPresentationDelayMs = 1000;
 
 -(void)tick
 {
+    _started = YES;
     if (_settings.targetBitrateKbps > 0) {
         [self doMuxCBR];
     } else {
@@ -339,8 +341,9 @@ static const NSUInteger kTSMuxerMaxPresentationDelayMs = 1000;
 -(void)resumeAfterPause
 {
     const BOOL isCBR = _settings.targetBitrateKbps > 0;
-    // Nothing has gone out yet (the first start): the first tick anchors everything.
-    if (isCBR ? self.startTimeWallClockNanos == 0 : _pcr.lastEmissionTimeNanos == kNeverSent) {
+    // The first start keeps queued units. A later resume drops them even before the first PCR.
+    if (!_started) {
+        _started = YES;
         return;
     }
 
@@ -364,7 +367,7 @@ static const NSUInteger kTSMuxerMaxPresentationDelayMs = 1000;
     }
     [self.accessUnits removeAllObjects];
 
-    if (isCBR) {
+    if (isCBR && self.startTimeWallClockNanos != 0) {
         // Re-anchor the pacer: what it owes for the pause is skipped, not sent as null packets.
         const uint64_t nowNanos = self.wallClockNanos();
         const uint64_t pacedNanos = nowNanos - self.startTimeWallClockNanos - self.cbrSkippedNanos;

@@ -400,6 +400,27 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
     XCTAssertEqual(timeline.unflaggedContinuityErrors, 0u);
 }
 
+-(void)test_vbr_resumeBeforeVideoDropsPrePauseAudio
+{
+    TSTimelineRecorder *recorder = [TSTimelineRecorder new];
+    __block uint64_t clock = 5000 * kMs;
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(0, 0)
+                                        wallClockNanos:^{ return clock; } delegate:recorder];
+    [muxer enqueueAccessUnit:makeAU(kAudioPid, clock, 0, 300)];
+    [muxer resumeAfterPause]; // first start preserves queued audio
+    [muxer tick];
+    TSTimeline *before = [[TSTimeline alloc] initWithPackets:recorder.packets];
+    XCTAssertEqual(before.pes.count, 1u);
+    XCTAssertEqual(before.pcrs.count, 0u);
+    clock += 20 * kMs;
+    [muxer enqueueAccessUnit:makeAU(kAudioPid, clock, 0, 300)];
+    clock += 60000 * kMs;
+    [muxer resumeAfterPause];
+    [muxer tick];
+    TSTimeline *after = [[TSTimeline alloc] initWithPackets:recorder.packets];
+    XCTAssertEqual(after.pes.count, 1u);
+}
+
 /// VBR has no pacing to catch up, but its PCR jumps by the pause too: the first PCR after a
 /// resume carries the discontinuity indicator.
 -(void)test_vbr_resumeAfterPause_flagsThePcrJump
