@@ -163,6 +163,10 @@ typedef struct {
 
 @synthesize settings = _settings;
 
+/// The longest presentation delay: a PTS leads the PCR by up to the delay, and the T-STD lets data
+/// stay in its buffers for at most a second (ISO/IEC 13818-1 §2.4.2.6).
+static const NSUInteger kTSMuxerMaxPresentationDelayMs = 1000;
+
 +(void)validateSettings:(TSMuxerSettings *)settings
 {
     if ([TSPidUtil isCustomPidInvalid:settings.pmtPid]) {
@@ -191,6 +195,10 @@ typedef struct {
     }
     if (settings.pcrIntervalMs == 0) {
         [NSException raise:@"TSMuxerInvalidSettingsException" format:@"PCR interval must be > 0"];
+    }
+    if (settings.presentationDelayMs > kTSMuxerMaxPresentationDelayMs) {
+        [NSException raise:@"TSMuxerInvalidSettingsException" format:@"Presentation delay must be <= %lu ms",
+         (unsigned long)kTSMuxerMaxPresentationDelayMs];
     }
 }
 
@@ -651,14 +659,12 @@ static inline BOOL isIntervalElapsed(uint64_t lastTimeNanos, uint64_t intervalNa
     return _settings.targetBitrateKbps > 0 ? self.startTimeWallClockNanos + transportNanos : transportNanos;
 }
 
-/// How far ahead of the wall clock a first access unit's timestamp may be before it is taken for
-/// a stamp on another clock. In CBR, transport time trails the wall clock by the time since the
-/// last tick (a tick paces out from about where the previous one ended), so a first unit stamped
-/// after the last tick seems to be muxed before its timestamp, by up to how long the ticks were
-/// late. Ticks come every few milliseconds, and ones starved for a second mean the stream is not
-/// working; a stamp on another clock (another epoch) is off by far more. A clock less than this
-/// ahead can't be told from the pacer's lag; it gives a first lead of at most the delay plus this,
-/// still far from a wrap (26.5 h).
+/// How far ahead of the wall clock, read when it is muxed, a first access unit's timestamp may be
+/// before it is taken for a stamp on another clock. A stamp on the muxer's own clock is never ahead
+/// of it, however long the ticks were starved (in CBR the transport time can trail the wall clock
+/// by that long, so the lead itself can be the delay plus more than a second); a stamp on another
+/// clock (another epoch) is off by far more. A clock less than this ahead is not told from the
+/// muxer's own: it gives a first lead of at most the delay plus this, still far from a wrap (26.5 h).
 static const int64_t kForeignClockAheadNanos = 1000000000;
 
 /// The anchor subtracted from every PTS and DTS, given the first access unit's DTS (or PTS) and
@@ -670,10 +676,12 @@ static const int64_t kForeignClockAheadNanos = 1000000000;
 /// with the first timestamp as anchor. The first access unit's lead is clamped, with a warning:
 /// - one muxed later than the delay after its stamp (or stamped on a clock that is behind) anchors
 ///   at itself, as without a delay, rather than give a PTS behind the PCR;
-/// - one stamped more than kForeignClockAheadNanos ahead (on another clock) leads by the delay,
-///   rather than by the delay plus the clock's offset, which could wrap.
-/// A first unit less than that ahead (the CBR pacer's lag) is not clamped: clamping it would take
-/// the lag off every later access unit's lead.
+/// - one stamped more than kForeignClockAheadNanos ahead of the wall clock read now (on another
+///   clock) leads by the delay, rather than by the delay plus the clock's offset, which could wrap.
+/// The test for another clock is against the wall clock, not the transport time: in CBR the
+/// transport time trails the wall clock by up to the time since the last tick, and a first unit
+/// that seems ahead only by that (the pacer's lag, even of more than a second) is not clamped:
+/// clamping it would take the lag off every later access unit's lead.
 -(CMTime)ptsAnchorForFirstTimestamp:(CMTime)first transportNanos:(uint64_t)transportNanos
 {
     if (_settings.presentationDelayMs == 0) {
@@ -684,15 +692,16 @@ static const int64_t kForeignClockAheadNanos = 1000000000;
     const int64_t latencyNanos = wallNanos - firstNanos;
     const int64_t delayNanos = (int64_t)_settings.presentationDelayMs * 1000000;
     int64_t leadNanos = delayNanos - latencyNanos;
+    const int64_t aheadOfNowNanos = firstNanos - (int64_t)self.wallClockNanos();
     if (leadNanos < 0) {
         TSLogWarn(@"The first access unit was muxed %lld ms after its timestamp, later than the presentation delay"
                   " (%lu ms), or it is stamped on another clock: timestamps are anchored at it",
                   latencyNanos / 1000000, (unsigned long)_settings.presentationDelayMs);
         leadNanos = 0;
-    } else if (latencyNanos < -kForeignClockAheadNanos) {
+    } else if (aheadOfNowNanos > kForeignClockAheadNanos) {
         TSLogWarn(@"The first access unit's timestamp is %lld ms ahead of the wall clock, so it is stamped on another"
                   " clock: it leads PCR 0 by the presentation delay (%lu ms)",
-                  -latencyNanos / 1000000, (unsigned long)_settings.presentationDelayMs);
+                  aheadOfNowNanos / 1000000, (unsigned long)_settings.presentationDelayMs);
         leadNanos = delayNanos;
     }
     const int64_t leadTicks = (leadNanos * 9 + 50000) / 100000; // nanoseconds to 90 kHz, rounded

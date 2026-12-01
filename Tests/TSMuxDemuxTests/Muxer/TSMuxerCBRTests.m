@@ -80,8 +80,8 @@ static NSUInteger countNullPackets(NSArray<NSData*> *packets) {
 #pragma mark - Settings Helper
 
 /// No presentation delay: timestamps anchor at the first access unit muxed.
-static TSMuxerSettings *makeSettings(void) {
-    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:0];
+static TSMuxerSettings *makeSettingsWithDelay(NSUInteger presentationDelayMs) {
+    TSMuxerSettings *settings = [[TSMuxerSettings alloc] initWithPresentationDelayMs:presentationDelayMs];
     settings.pmtPid = 4096;
     settings.pcrPid = 256;
     settings.videoPid = 256;
@@ -89,6 +89,10 @@ static TSMuxerSettings *makeSettings(void) {
     settings.psiIntervalMs = 250;
     settings.pcrIntervalMs = 30;
     return settings;
+}
+
+static TSMuxerSettings *makeSettings(void) {
+    return makeSettingsWithDelay(0);
 }
 
 #pragma mark - Tests
@@ -170,6 +174,21 @@ static TSMuxerSettings *makeSettings(void) {
     settings.videoPid = 256;
     XCTAssertThrows(([[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return (uint64_t)0; } delegate:nil]),
                     @"audioPid == videoPid should throw");
+}
+
+/// The presentation delay is at most a second, the longest the T-STD lets data wait in its buffers
+/// (ISO/IEC 13818-1 §2.4.2.6): a PTS leads the PCR by up to the delay.
+- (void)test_init_acceptsAPresentationDelayOfASecond {
+    XCTAssertNoThrow(([[TSMuxer alloc] initWithSettings:makeSettingsWithDelay(1000)
+                                         wallClockNanos:^{ return (uint64_t)0; } delegate:nil]),
+                     @"presentationDelayMs == 1000 should be accepted");
+}
+
+- (void)test_init_rejectsAPresentationDelayOverASecond {
+    XCTAssertThrowsSpecificNamed(([[TSMuxer alloc] initWithSettings:makeSettingsWithDelay(1001)
+                                                     wallClockNanos:^{ return (uint64_t)0; } delegate:nil]),
+                                 NSException, @"TSMuxerInvalidSettingsException",
+                                 @"presentationDelayMs == 1001 should throw");
 }
 
 - (void)test_settings_copyPreservesAllFields {

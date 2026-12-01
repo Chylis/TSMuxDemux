@@ -178,8 +178,9 @@ The presentation delay has no default: it is how long after its timestamp (on th
 access unit is presented on the PCR's clock, so every PTS and DTS leads the PCR by the delay less
 the access unit's encode latency and its time in the muxer. Choose it above the slowest encoder's
 latency, with a margin; for a receiver that follows the PCR it is the delay from capture to
-presentation. 0 is valid and anchors the timestamps at the first access unit muxed (PTS 0 at
-PCR 0), whatever its latency.
+presentation. It is at most 1000 ms, the longest the T-STD lets data stay in its buffers
+(ISO/IEC 13818-1 §2.4.2.6); the muxer's initialiser throws for more. 0 is valid and anchors the
+timestamps at the first access unit muxed (PTS 0 at PCR 0), whatever its latency.
 
 3) Create muxer:
 ```objc

@@ -54,7 +54,9 @@
 @property(nonatomic) NSUInteger maxNumQueuedAccessUnits;
 
 /// How long after its timestamp an access unit is presented, on the PCR's clock, in milliseconds.
-/// Required: set by -initWithPresentationDelayMs:, there is no default.
+/// Required: set by -initWithPresentationDelayMs:, there is no default. At most 1000: a PTS leads
+/// the PCR by up to the delay, and the T-STD lets data stay in its buffers for at most a second
+/// (ISO/IEC 13818-1 §2.4.2.6). The muxer's initialiser throws TSMuxerInvalidSettingsException for more.
 /// Every PTS and DTS then leads the PCR at its packet by this delay less the time from the access
 /// unit's timestamp to that packet (its encode latency, then the queue and, in CBR, the pacer),
 /// so choose it above that, with a margin. Requires access-unit timestamps on the wall clock
@@ -64,9 +66,11 @@
 /// delay less its own latency (to whole 90 kHz ticks, so frame-grid timestamps keep even steps).
 /// A first access unit muxed later than the delay after its timestamp (or stamped on a clock that
 /// is behind) is anchored at itself, as with 0: its DTS is PTS 0 at PCR 0. One stamped on a clock
-/// more than a second ahead leads PCR 0 by the delay: its DTS is PTS delay at PCR 0. Both log a
-/// warning. One less than a second ahead is taken for the CBR pacer's lag (transport time trails
-/// the wall clock by up to the time since the last tick) and leads PCR 0 by the delay plus that.
+/// more than a second ahead of the wall clock when it is muxed leads PCR 0 by the delay: its DTS is
+/// PTS delay at PCR 0. Both log a warning. One that is ahead of the transport time but not of the
+/// wall clock (in CBR, transport time trails the wall clock by up to the time since the last tick,
+/// a second or more if the ticks were starved) leads PCR 0 by the delay plus that lag, as does one
+/// less than a second ahead of the wall clock, by the delay plus its offset.
 /// 0 is a valid, explicit choice: timestamps are anchored at the first access unit muxed, whatever
 /// its latency: its DTS (or PTS) is PTS 0 at PCR 0, so an access unit with a longer latency than
 /// the first one's (video after audio, say) is muxed after its PTS.

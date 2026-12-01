@@ -607,18 +607,20 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 
 /// In CBR the transport time trails the wall clock by up to the time since the last tick, so a
 /// first access unit stamped after the last tick seems to come before its stamp. That is not a
-/// foreign clock: when the ticks were starved for 200 ms just before it, the first unit leads PCR 0
-/// by the delay plus the starvation, and every later access unit still leads the PCR by the delay
-/// less its latency. (Clamping the first lead to the delay took the starvation off every lead.)
--(void)test_presentationDelay_cbr_ticksStarvedBeforeTheFirstUnit_keepTheMargin
+/// foreign clock, however long the ticks were starved: when they were starved for `starvedMs` just
+/// before it, the first unit leads PCR 0 by the delay plus the starvation, and every later access
+/// unit still leads the PCR by the delay less its latency. (Clamping the first lead to the delay
+/// took the starvation off every lead.)
+-(void)assertTicksStarvedBeforeTheFirstUnitKeepTheMargin:(uint64_t)starvedMs
 {
+    NSString *what = [NSString stringWithFormat:@"starved %llu ms", starvedMs];
     TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
     __block uint64_t clock = 5000 * kMs;
     TSMuxerSettings *settings = makeTimelineSettings(5000, 800);
     TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:settings wallClockNanos:^{ return clock; } delegate:recorder];
     [muxer tick];
-    // No tick for 200 ms; then a sound captured 40 ms ago, out of its encoder 30 ms after capture.
-    clock += 200 * kMs;
+    // No tick for `starvedMs`; then a sound captured 40 ms ago, out of its encoder 30 ms after capture.
+    clock += starvedMs * kMs;
     const uint64_t capture = clock - 40 * kMs;
     [muxer enqueueAccessUnit:makeAU(kAudioPid, capture, 0, 300)];
     NSArray<NSString*> *warnings = delayWarningsDuring(^{
@@ -630,14 +632,83 @@ static NSArray<NSString*> *delayWarningsDuring(void (^block)(void))
 
     TSTimeline *timeline = [[TSTimeline alloc] initWithPackets:recorder.packets];
     TSTimelinePes *first = timeline.pes.firstObject;
-    XCTAssertEqual(first.pid, kAudioPid);
+    XCTAssertEqual(first.pid, kAudioPid, @"%@", what);
     // Muxed at transport time 0.6 ms (after the PAT and PMT) of a pacer that started at the first
-    // tick, 160 ms before the unit's capture: it leads PCR 0 by 800 + 160 - 0.6 ms.
-    XCTAssertEqualWithAccuracy((double)first.pts / 90.0, 800.0 + 160.0 - 0.6, 0.1);
-    XCTAssertEqual(warnings.count, 0u, @"%@", warnings);
-    NSDictionary<NSNumber*, NSNumber*> *checked = checkLeadsFrom(timeline, 800, @"after the starved tick", caughtUp);
-    XCTAssertGreaterThan(checked[@(kVideoPid)].unsignedIntegerValue, 35u);
-    XCTAssertGreaterThan(checked[@(kAudioPid)].unsignedIntegerValue, 60u);
+    // tick, starvedMs - 40 ms before the unit's capture: it leads PCR 0 by 800 + that - 0.6 ms.
+    XCTAssertEqualWithAccuracy((double)first.pts / 90.0, 800.0 + (double)starvedMs - 40.0 - 0.6, 0.1, @"%@", what);
+    XCTAssertEqual(warnings.count, 0u, @"%@: %@", what, warnings);
+    NSDictionary<NSNumber*, NSNumber*> *checked = checkLeadsFrom(timeline, 800, what, caughtUp);
+    XCTAssertGreaterThan(checked[@(kVideoPid)].unsignedIntegerValue, 35u, @"%@", what);
+    XCTAssertGreaterThan(checked[@(kAudioPid)].unsignedIntegerValue, 60u, @"%@", what);
+}
+
+-(void)test_presentationDelay_cbr_ticksStarvedBeforeTheFirstUnit_keepTheMargin
+{
+    [self assertTicksStarvedBeforeTheFirstUnitKeepTheMargin:200];
+}
+
+/// Starved for more than a second: the first unit's timestamp is then more than a second ahead of
+/// the transport time, but not of the wall clock, so it is still not taken for a foreign clock.
+-(void)test_presentationDelay_cbr_ticksStarvedOverASecondBeforeTheFirstUnit_keepTheMargin
+{
+    [self assertTicksStarvedBeforeTheFirstUnitKeepTheMargin:1200];
+}
+
+/// Muxes one video access unit stamped `aheadMs` ahead of the wall clock at the tick that muxes it,
+/// with an 800 ms delay, and returns the timeline and the delay warnings.
+-(TSTimeline *)muxFirstUnitAhead:(uint64_t)aheadMs rateKbps:(NSUInteger)rate warnings:(NSArray<NSString*> **)warningsOut
+{
+    TSTimelineRecorder *recorder = [[TSTimelineRecorder alloc] init];
+    __block uint64_t clock = 5000 * kMs;
+    TSMuxer *muxer = [[TSMuxer alloc] initWithSettings:makeTimelineSettings(rate, 800)
+                                        wallClockNanos:^{ return clock; } delegate:recorder];
+    *warningsOut = delayWarningsDuring(^{
+        if (rate > 0) {
+            // The first tick starts the pacer; the unit is muxed at the next one.
+            [muxer tick];
+            clock += 10 * kMs;
+        }
+        [muxer enqueueAccessUnit:makeAU(kVideoPid, clock + aheadMs * kMs, 0, 2000)];
+        [muxer tick];
+        clock += 10 * kMs;
+        [muxer tick];
+    });
+    return [[TSTimeline alloc] initWithPackets:recorder.packets];
+}
+
+/// The threshold for a foreign clock is a second ahead of the wall clock. A first access unit
+/// 0.9 s ahead is not clamped and not warned about: it leads PCR 0 by the delay plus 0.9 s (in
+/// CBR plus the 9.4 ms the transport time trails the wall clock at that tick: 10 ms since the
+/// first tick, less the PAT and PMT's 0.6 ms).
+-(void)test_presentationDelay_aFirstAccessUnitLessThanASecondAhead_isNotClamped
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        NSString *what = [NSString stringWithFormat:@"rate %@", rate];
+        NSArray<NSString*> *warnings = nil;
+        TSTimeline *timeline = [self muxFirstUnitAhead:900 rateKbps:rate.unsignedIntegerValue warnings:&warnings];
+        XCTAssertEqual(timeline.pes.count, 1u, @"%@", what);
+        XCTAssertEqual(timeline.pcrs.firstObject.value, 0u, @"%@", what);
+        if (rate.unsignedIntegerValue == 0) {
+            XCTAssertEqual(timeline.pes.firstObject.pts, (800 + 900) * 90, @"%@", what);
+        } else {
+            XCTAssertEqualWithAccuracy((double)timeline.pes.firstObject.pts / 90.0, 800.0 + 900.0 + 9.4, 0.1, @"%@", what);
+        }
+        XCTAssertEqual(warnings.count, 0u, @"%@: %@", what, warnings);
+    }
+}
+
+/// 1.1 s ahead is a foreign clock: the first access unit leads PCR 0 by the delay, with one warning.
+-(void)test_presentationDelay_aFirstAccessUnitMoreThanASecondAhead_isClamped
+{
+    for (NSNumber *rate in @[@0, @5000]) {
+        NSString *what = [NSString stringWithFormat:@"rate %@", rate];
+        NSArray<NSString*> *warnings = nil;
+        TSTimeline *timeline = [self muxFirstUnitAhead:1100 rateKbps:rate.unsignedIntegerValue warnings:&warnings];
+        XCTAssertEqual(timeline.pes.count, 1u, @"%@", what);
+        XCTAssertEqual(timeline.pcrs.firstObject.value, 0u, @"%@", what);
+        XCTAssertEqual(timeline.pes.firstObject.pts, 800 * 90, @"%@", what);
+        XCTAssertEqual(warnings.count, 1u, @"%@: %@", what, warnings);
+    }
 }
 
 /// The delay moves every timestamp by the same whole number of 90 kHz ticks: a 59.94 Hz frame
