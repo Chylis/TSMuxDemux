@@ -17,6 +17,19 @@
     NSDictionary<ProgramNumber, PmtPid> *_programmes;
 }
 
+@synthesize psi = _psi;
+
+-(instancetype)init
+{
+    return [self initWithTransportStreamId:0 programmes:@{}];
+}
+
+// The builder's PSI type has public setters. Give callers their own copy.
+-(TSProgramSpecificInformationTable *)psi
+{
+    return [_psi copy];
+}
+
 #pragma mark - Muxer
 
 -(instancetype _Nullable)initWithTransportStreamId:(uint16_t)transportStreamId
@@ -37,7 +50,7 @@
                 reservedBit1:PSI_PRIVATE_BIT
                 reservedBits2:PSI_RESERVED_BITS
                 sectionLength:sectionDataExcludingCrc.length + PSI_CRC_LEN
-                sectionDataExcludingCrc:sectionDataExcludingCrc
+                sectionDataExcludingCrc:[sectionDataExcludingCrc copy]
                 crc:0];
         _programmes = [TSProgramAssociationTable programmesFromPSI:_psi];
     }
@@ -46,7 +59,7 @@
 
 -(NSData* _Nonnull)toTsPacketPayload
 {
-    return [self.psi toTsPacketPayload:self.psi.sectionDataExcludingCrc];
+    return [_psi toTsPacketPayload:_psi.sectionDataExcludingCrc];
 }
 
 +(NSData*)makeSectionDataFromTransportStreamId:(uint16_t)transportStreamId
@@ -97,8 +110,8 @@
     
     self = [super init];
     if (self) {
-        _psi = psi;
-        _programmes = [TSProgramAssociationTable programmesFromPSI:psi];
+        _psi = [psi copy];
+        _programmes = [TSProgramAssociationTable programmesFromPSI:_psi];
     }
     
     return self;
@@ -109,7 +122,7 @@
 
 -(uint16_t)transportStreamId
 {
-    return self.psi.byte4And5;
+    return _psi.byte4And5;
 }
 
 -(ProgramNumber)programNumberFromPid:(uint16_t)pid
@@ -188,13 +201,13 @@
 
 -(NSUInteger)hash
 {
-    return self.transportStreamId ^ self.psi.versionNumber ^ self.programmes.hash;
+    return self.transportStreamId ^ _psi.versionNumber ^ self.programmes.hash;
 }
 
 -(NSString*)description
 {
     return [NSString stringWithFormat:@"{ v: %u, tsId: %hu, programmes: %@ }",
-            self.psi.versionNumber,
+            _psi.versionNumber,
             self.transportStreamId,
             self.programmes];
 }

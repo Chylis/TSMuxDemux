@@ -12,7 +12,7 @@
 #define PSI_RESERVED_BITS 0x03
 #define PSI_CRC_LEN 4
 
-@interface TSProgramSpecificInformationTable : NSObject
+@interface TSProgramSpecificInformationTable : NSObject <NSCopying>
 
 @property(nonatomic, readonly) uint8_t tableId;
 @property(nonatomic, readonly) uint8_t sectionSyntaxIndicator;

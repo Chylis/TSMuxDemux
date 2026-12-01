@@ -14,6 +14,17 @@
 
 @implementation TSProgramSpecificInformationTable
 
+-(id)copyWithZone:(NSZone *)zone
+{
+    return [[TSProgramSpecificInformationTable allocWithZone:zone] initWithTableId:_tableId
+                                                            sectionSyntaxIndicator:_sectionSyntaxIndicator
+                                                                      reservedBit1:_reservedBit1
+                                                                     reservedBits2:_reservedBits2
+                                                                     sectionLength:_sectionLength
+                                                           sectionDataExcludingCrc:[_sectionDataExcludingCrc copy]
+                                                                               crc:_crc];
+}
+
 #pragma mark - Muxer
 
 -(NSData* _Nonnull)toTsPacketPayload:(NSData* _Nonnull)sectionDataExcludingCrc

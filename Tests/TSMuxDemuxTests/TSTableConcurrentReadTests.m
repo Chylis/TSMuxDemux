@@ -58,6 +58,38 @@ static NSArray *readConcurrently(id (^read)(void))
     return seen;
 }
 
+-(void)testPlainTablesHaveEmptyCollections
+{
+    XCTAssertEqualObjects([TSProgramAssociationTable new].programmes, @{});
+    XCTAssertEqualObjects([TSProgramMapTable new].elementaryStreams, [NSSet set]);
+}
+
+-(void)testPublishedTablesKeepTheirSectionSnapshot
+{
+    TSProgramAssociationTable *source = [[TSProgramAssociationTable alloc] initWithTransportStreamId:7 programmes:@{@1: @256}];
+    TSProgramSpecificInformationTable *input = source.psi;
+    NSMutableData *bytes = [input.sectionDataExcludingCrc mutableCopy];
+    input.sectionDataExcludingCrc = bytes;
+    TSProgramAssociationTable *pat = [[TSProgramAssociationTable alloc] initWithPSI:input];
+    NSData *payload = pat.toTsPacketPayload;
+    [bytes resetBytesInRange:NSMakeRange(0, bytes.length)];
+    XCTAssertEqual(pat.transportStreamId, 7);
+    pat.psi.sectionDataExcludingCrc = nil;
+    XCTAssertEqualObjects(pat.toTsPacketPayload, payload);
+    XCTAssertEqualObjects(pat.programmes, (@{@1: @256}));
+
+    TSProgramMapTable *map = [[TSProgramMapTable alloc] initWithProgramNumber:1 versionNumber:2 pcrPid:257
+                                                             elementaryStreams:[NSSet set]];
+    input = map.psi;
+    TSProgramMapTable *pmt = [[TSProgramMapTable alloc] initWithPSI:input];
+    payload = pmt.toTsPacketPayload;
+    input.sectionDataExcludingCrc = nil;
+    pmt.psi.crc = 42;
+    XCTAssertEqual(pmt.pcrPid, 257);
+    XCTAssertEqual(pmt.psi.crc, 0u);
+    XCTAssertEqualObjects(pmt.toTsPacketPayload, payload);
+}
+
 #pragma mark - PAT
 
 - (void)test_pat_programmesReadConcurrentlyOnAFreshlyParsedTable {

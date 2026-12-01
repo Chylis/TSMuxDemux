@@ -20,6 +20,19 @@
     NSSet<TSElementaryStream*> *_elementaryStreams;
 }
 
+@synthesize psi = _psi;
+
+-(instancetype)init
+{
+    return [self initWithProgramNumber:0 versionNumber:0 pcrPid:0 elementaryStreams:[NSSet set]];
+}
+
+// The builder's PSI type has public setters. Give callers their own copy.
+-(TSProgramSpecificInformationTable *)psi
+{
+    return [_psi copy];
+}
+
 #pragma mark - Muxer
 
 -(instancetype _Nullable)initWithProgramNumber:(uint16_t)programNumber
@@ -44,7 +57,7 @@
                 reservedBit1:PSI_PRIVATE_BIT
                 reservedBits2:PSI_RESERVED_BITS
                 sectionLength:sectionDataExcludingCrc.length + PSI_CRC_LEN
-                sectionDataExcludingCrc:sectionDataExcludingCrc
+                sectionDataExcludingCrc:[sectionDataExcludingCrc copy]
                 crc:0];
         _elementaryStreams = [TSProgramMapTable elementaryStreamsFromPSI:_psi];
     }
@@ -53,7 +66,7 @@
 
 -(NSData*)toTsPacketPayload
 {
-    return [self.psi toTsPacketPayload:self.psi.sectionDataExcludingCrc];
+    return [_psi toTsPacketPayload:_psi.sectionDataExcludingCrc];
 }
 
 +(NSData*)makeSectionDataFromProgramNumber:(uint16_t)programNumber
@@ -153,8 +166,8 @@
     
     self = [super init];
     if (self) {
-        _psi = psi;
-        _elementaryStreams = [TSProgramMapTable elementaryStreamsFromPSI:psi];
+        _psi = [psi copy];
+        _elementaryStreams = [TSProgramMapTable elementaryStreamsFromPSI:_psi];
     }
     
     return self;
@@ -166,13 +179,13 @@
 
 -(uint16_t)programNumber
 {
-    return self.psi.byte4And5;
+    return _psi.byte4And5;
 }
 -(uint16_t)pcrPid
 {
-    if (self.psi.sectionDataExcludingCrc.length < 7) return 0;
+    if (_psi.sectionDataExcludingCrc.length < 7) return 0;
     TSBitReader reader = TSBitReaderMakeWithBytes(
-        (const uint8_t *)self.psi.sectionDataExcludingCrc.bytes + 5, 2);
+        (const uint8_t *)_psi.sectionDataExcludingCrc.bytes + 5, 2);
     TSBitReaderSkipBits(&reader, 3);  // reserved
     return TSBitReaderReadBits(&reader, 13);
 }
@@ -188,7 +201,7 @@ static uint16_t programInfoLengthOf(TSProgramSpecificInformationTable *psi)
 
 -(uint16_t)programInfoLength
 {
-    return programInfoLengthOf(self.psi);
+    return programInfoLengthOf(_psi);
 }
 
 -(NSArray<TSDescriptor*> * _Nullable)programDescriptors
@@ -197,11 +210,11 @@ static uint16_t programInfoLengthOf(TSProgramSpecificInformationTable *psi)
     uint16_t programInfoLength = self.programInfoLength;
     if (programInfoLength == 0) return programDescriptors;
 
-    NSUInteger dataLength = self.psi.sectionDataExcludingCrc.length;
+    NSUInteger dataLength = _psi.sectionDataExcludingCrc.length;
     if (9 + programInfoLength > dataLength) return programDescriptors;
 
     TSBitReader reader = TSBitReaderMakeWithBytes(
-        (const uint8_t *)self.psi.sectionDataExcludingCrc.bytes + 9,
+        (const uint8_t *)_psi.sectionDataExcludingCrc.bytes + 9,
         programInfoLength);
 
     while (TSBitReaderRemainingBytes(&reader) >= 2) {
@@ -325,13 +338,13 @@ static uint16_t programInfoLengthOf(TSProgramSpecificInformationTable *psi)
 -(BOOL)isEqualToPmt:(TSProgramMapTable *)pmt
 {
     return self.programNumber == pmt.programNumber
-    && self.psi.versionNumber == pmt.psi.versionNumber
+    && _psi.versionNumber == pmt->_psi.versionNumber
     && [self.elementaryStreams isEqual:pmt.elementaryStreams];
 }
 
 -(NSUInteger)hash
 {
-    return self.programNumber ^ (self.psi.versionNumber << 16) ^ self.elementaryStreams.hash;
+    return self.programNumber ^ (_psi.versionNumber << 16) ^ self.elementaryStreams.hash;
 }
 
 -(NSString*)description
@@ -353,7 +366,7 @@ static uint16_t programInfoLengthOf(TSProgramSpecificInformationTable *psi)
     
     return [NSString stringWithFormat:
             @"{ v: %u, program: %hu, pcrPid: %hu, tags: [%@], streams: %@ }",
-            self.psi.versionNumber,
+            _psi.versionNumber,
             self.programNumber,
             self.pcrPid,
             progDescriptors,
