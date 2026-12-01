@@ -7,6 +7,7 @@
 
 #import "TSLog.h"
 #import <stdatomic.h>
+#import <stdio.h>
 #import <os/lock.h>
 
 // Thread-safe storage for log level using atomic operations
@@ -76,7 +77,9 @@ static NSString* const kTSLogDateFormatKey = @"TSLogDateFormatter";
     NSDate *now = [NSDate date];
     NSString *timestamp = [self utcTimestampFromDate:now];
     NSString *levelName = [self levelName:level];
-    NSLog(@"[%@] [TS] [%@] [%@] %@", timestamp, levelName, className, message);
+    NSString *line = [NSString stringWithFormat:@"[%@] [TS] [%@] [%@] %@\n",
+                      timestamp, levelName, className, message];
+    fputs(line.UTF8String, stderr);
 
     // Call sink block if set
     os_unfair_lock_lock(&sLogSinkLock);
