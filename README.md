@@ -6,6 +6,11 @@ Supports both DVB and ATSC broadcast standards.
 
 **Disclaimer:** The muxer and demuxer provide basic functionality and are not fully compliant with ITU-T H.222.
 
+TSLog writes to the Apple unified log under `com.github.Chylis.TSMuxDemux` with an empty category.
+The originating class or file appears in the message text. Read the log in Console.app or the
+Xcode console, or filter by class with
+`log stream --level debug --predicate 'subsystem == "com.github.Chylis.TSMuxDemux" AND eventMessage CONTAINS "[TSDemuxer]"'`.
+
 ## Demuxer
 
 ### Supported Standards

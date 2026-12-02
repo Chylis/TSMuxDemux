@@ -7,7 +7,7 @@
 
 #import "TSLog.h"
 #import <stdatomic.h>
-#import <stdio.h>
+#import <os/log.h>
 #import <os/lock.h>
 
 // Thread-safe storage for log level using atomic operations
@@ -19,6 +19,26 @@ static os_unfair_lock sLogSinkLock = OS_UNFAIR_LOCK_INIT;
 
 // Key for thread-local date formatter cache
 static NSString* const kTSLogDateFormatKey = @"TSLogDateFormatter";
+
+static os_log_t moduleLog(void)
+{
+    static os_log_t log;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        log = os_log_create("com.github.Chylis.TSMuxDemux", "");
+    });
+    return log;
+}
+
+static os_log_type_t logType(TSLogLevel level)
+{
+    switch (level) {
+        case TSLogLevelError: return OS_LOG_TYPE_ERROR;
+        case TSLogLevelDebug: return OS_LOG_TYPE_INFO;
+        case TSLogLevelTrace: return OS_LOG_TYPE_DEBUG;
+        default:             return OS_LOG_TYPE_DEFAULT;
+    }
+}
 
 @implementation TSLog
 
@@ -77,9 +97,9 @@ static NSString* const kTSLogDateFormatKey = @"TSLogDateFormatter";
     NSDate *now = [NSDate date];
     NSString *timestamp = [self utcTimestampFromDate:now];
     NSString *levelName = [self levelName:level];
-    NSString *line = [NSString stringWithFormat:@"[%@] [TS] [%@] [%@] %@\n",
+    NSString *line = [NSString stringWithFormat:@"[%@] [TS] [%@] [%@] %@",
                       timestamp, levelName, className, message];
-    fputs(line.UTF8String, stderr);
+    os_log_with_type(moduleLog(), logType(level), "%{public}@", line);
 
     // Call sink block if set
     os_unfair_lock_lock(&sLogSinkLock);
