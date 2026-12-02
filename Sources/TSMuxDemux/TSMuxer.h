@@ -127,8 +127,9 @@
 /// - CBR: the pacing clock is re-anchored, so the pause is not padded afterwards with null
 ///   packets (the pacer would otherwise catch it all up in one go: about 260 MB after a minute at
 ///   35 Mbps). Transport time moves on by the pause, so the PCR stays in step with the wall clock.
-/// - Both modes: the PCR has jumped by the pause, so the next PCR is sent at once, before any PES
-///   stamped in the new time base, and carries the discontinuity indicator (ISO 13818-1 §2.4.3.5).
+/// - In either mode, if a PCR was emitted before the pause, the next PCR precedes any PES stamped
+///   in the resumed time base and carries the discontinuity indicator (ISO 13818-1 §2.4.3.5).
+///   Before the first PCR, fresh audio can precede the first PCR on a video PID.
 /// Not thread safe — call from the same thread/queue as tick.
 -(void)resumeAfterPause;
 
